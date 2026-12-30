@@ -1,0 +1,51 @@
+[
+  {
+    "input": {
+      "value": "blue",
+      "items": [
+        {
+          "id": "r1",
+          "value": "blue"
+        },
+        {
+          "id": "r2",
+          "value": "red"
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "matches": [
+        "r1"
+      ]
+    }
+  },
+  {
+    "input": {
+      "value": "",
+      "items": [
+        {
+          "id": "",
+          "value": ""
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "invalid or duplicate row",
+      "matches": []
+    }
+  },
+  {
+    "input": {
+      "value": "red",
+      "items": []
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "matches": []
+    }
+  }
+]

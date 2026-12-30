@@ -1,0 +1,28 @@
+namespace blood_db
+
+test "workflow case 1" {
+    let encoded = process_json("{\"value\":\"blue\",\"items\":[{\"id\":\"r1\",\"value\":\"blue\"},{\"id\":\"r2\",\"value\":\"red\"}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.matches.len() == 1
+    assert result.matches[0] == "r1"
+}
+
+test "workflow case 2" {
+    let encoded = process_json("{\"value\":\"\",\"items\":[{\"id\":\"\",\"value\":\"\"}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == false
+    assert result.error == "invalid or duplicate row"
+    assert result.matches.len() == 0
+
+}
+
+test "workflow case 3" {
+    let encoded = process_json("{\"value\":\"red\",\"items\":[]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.matches.len() == 0
+
+}

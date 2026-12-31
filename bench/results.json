@@ -1,0 +1,250 @@
+{
+  "generated_at": "2026-12-31T06:12:19+0100",
+  "host": {
+    "cpu_model": "AMD EPYC Processor (with IBPB)",
+    "nproc": 8,
+    "os": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+    "python": "3.14.9"
+  },
+  "methodology": {
+    "runs": 3,
+    "n": 50000,
+    "lookup_only_runs": 1,
+    "lookup_only_n": 200000,
+    "blood_command": "/home/tarun/work/blood-fleet/work/BloodDB/app bench 50000",
+    "python_baseline": "bench/baseline.py (4096-byte slotted B+tree pages, split, leaf chain scan, same WAL record layout, zlib.crc32)",
+    "sqlite_baseline": "bench/sqlite_baseline.py (sqlite3 in-memory for txn/query workloads; WAL-mode file recovery row for WAL replay)",
+    "units": "milliseconds unless suffixed _ns; speedup = python_ms / blood_ms"
+  },
+  "medians": {
+    "insert_txn_ns": {
+      "blood_ms": 1485.400257,
+      "python_ms": 12924.089234,
+      "sqlite_ms": 89.057766,
+      "speedup_vs_python": 8.700745252395631
+    },
+    "insert_autocommit_ns": {
+      "blood_ms": 4073.415197,
+      "python_ms": 15929.738616,
+      "sqlite_ms": 98.033987,
+      "speedup_vs_python": 3.9106592001060876
+    },
+    "lookup_ns": {
+      "blood_ms": 83.309936,
+      "python_ms": 713.262206,
+      "sqlite_ms": 103.953052,
+      "speedup_vs_python": 8.561550281349394
+    },
+    "range_scan_ns": {
+      "blood_ms": 1348.196336,
+      "python_ms": 6693.914572,
+      "sqlite_ms": 3814.328663,
+      "speedup_vs_python": 4.965088832580835
+    },
+    "update_ns": {
+      "blood_ms": 1093.862814,
+      "python_ms": 8936.093712,
+      "sqlite_ms": 115.573297,
+      "speedup_vs_python": 8.16930020623226
+    },
+    "wal_replay_ns": {
+      "blood_ms": 77.814821,
+      "python_ms": 24.360443,
+      "sqlite_ms": 1.743438,
+      "speedup_vs_python": 0.31305659624919013
+    },
+    "lookup_only": {
+      "n": 200000,
+      "blood_ms": 307.784607,
+      "python_ms": 2767.158244,
+      "sqlite_ms": 381.052915,
+      "speedup_vs_python": 8.990567367782626
+    }
+  },
+  "raw": {
+    "blood": [
+      {
+        "n": 50000,
+        "insert_txn_ns": 1485400257,
+        "insert_autocommit_ns": 3856035855,
+        "lookup_ns": 84774110,
+        "range_scan_ns": 1167606555,
+        "update_ns": 1093862814,
+        "wal_replay_ns": 81256910,
+        "wal_bytes": 6484377,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "commits": 2,
+        "lookup_only": false
+      },
+      {
+        "n": 50000,
+        "insert_txn_ns": 1521462521,
+        "insert_autocommit_ns": 4073415197,
+        "lookup_ns": 71318299,
+        "range_scan_ns": 1348196336,
+        "update_ns": 1027141207,
+        "wal_replay_ns": 71763982,
+        "wal_bytes": 6484377,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "commits": 2,
+        "lookup_only": false
+      },
+      {
+        "n": 50000,
+        "insert_txn_ns": 1449725778,
+        "insert_autocommit_ns": 4771115252,
+        "lookup_ns": 83309936,
+        "range_scan_ns": 1463434690,
+        "update_ns": 1172896104,
+        "wal_replay_ns": 77814821,
+        "wal_bytes": 6484377,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "commits": 2,
+        "lookup_only": false
+      }
+    ],
+    "python": [
+      {
+        "n": 50000,
+        "insert_txn_ns": 13075999695,
+        "insert_autocommit_ns": 14550035378,
+        "lookup_ns": 657601753,
+        "range_scan_ns": 5694621690,
+        "update_ns": 7480637329,
+        "wal_replay_ns": 26881975,
+        "wal_bytes": 6476143,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "commits": 3,
+        "lookup_only": false
+      },
+      {
+        "n": 50000,
+        "insert_txn_ns": 12846509287,
+        "insert_autocommit_ns": 15929738616,
+        "lookup_ns": 713262206,
+        "range_scan_ns": 7049366156,
+        "update_ns": 9117781081,
+        "wal_replay_ns": 24360443,
+        "wal_bytes": 6476143,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "commits": 3,
+        "lookup_only": false
+      },
+      {
+        "n": 50000,
+        "insert_txn_ns": 12924089234,
+        "insert_autocommit_ns": 17307950334,
+        "lookup_ns": 805477774,
+        "range_scan_ns": 6693914572,
+        "update_ns": 8936093712,
+        "wal_replay_ns": 22235431,
+        "wal_bytes": 6476143,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "commits": 3,
+        "lookup_only": false
+      }
+    ],
+    "sqlite": [
+      {
+        "n": 50000,
+        "insert_txn_ns": 85359274,
+        "insert_autocommit_ns": 98033987,
+        "lookup_ns": 91638839,
+        "range_scan_ns": 3264415676,
+        "update_ns": 171768386,
+        "wal_replay_ns": 1743438,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "lookup_only": false
+      },
+      {
+        "n": 50000,
+        "insert_txn_ns": 95816276,
+        "insert_autocommit_ns": 75303132,
+        "lookup_ns": 111745690,
+        "range_scan_ns": 3880919066,
+        "update_ns": 115573297,
+        "wal_replay_ns": 1648646,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "lookup_only": false
+      },
+      {
+        "n": 50000,
+        "insert_txn_ns": 89057766,
+        "insert_autocommit_ns": 99390053,
+        "lookup_ns": 103953052,
+        "range_scan_ns": 3814328663,
+        "update_ns": 102760217,
+        "wal_replay_ns": 3462397,
+        "hits": 50000,
+        "scanned_rows": 5000000,
+        "updates": 50000,
+        "lookup_only": false
+      }
+    ],
+    "blood_lookup_only": [
+      {
+        "n": 200000,
+        "insert_txn_ns": 6244484185,
+        "insert_autocommit_ns": 0,
+        "lookup_ns": 307784607,
+        "range_scan_ns": 0,
+        "update_ns": 0,
+        "wal_replay_ns": 0,
+        "wal_bytes": 12989203,
+        "hits": 200000,
+        "scanned_rows": 0,
+        "updates": 0,
+        "commits": 1,
+        "lookup_only": true
+      }
+    ],
+    "python_lookup_only": [
+      {
+        "n": 200000,
+        "insert_txn_ns": 47287647030,
+        "insert_autocommit_ns": 0,
+        "lookup_ns": 2767158244,
+        "range_scan_ns": 0,
+        "update_ns": 0,
+        "wal_replay_ns": 0,
+        "wal_bytes": 12980969,
+        "hits": 200000,
+        "scanned_rows": 0,
+        "updates": 0,
+        "commits": 2,
+        "lookup_only": true
+      }
+    ],
+    "sqlite_lookup_only": [
+      {
+        "n": 200000,
+        "insert_txn_ns": 347969906,
+        "insert_autocommit_ns": 0,
+        "lookup_ns": 381052915,
+        "range_scan_ns": 0,
+        "update_ns": 0,
+        "wal_replay_ns": 0,
+        "hits": 200000,
+        "scanned_rows": 0,
+        "updates": 0,
+        "lookup_only": true
+      }
+    ]
+  }
+}

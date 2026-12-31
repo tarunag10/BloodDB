@@ -185,3 +185,7 @@ Reading the results honestly: Blood beats the same-algorithm Python baseline on 
 4. Secondary indexes, OR/joins/GROUP BY, multi-column PKs, NULL three-valued logic.
 5. Optimize WAL CRC (word-at-a-time/SIMD) and only log changed page images at checkpoint; incremental autocommit WAL.
 6. Benchmarks with concurrent readers/writers, larger working sets, and a Rust/C ceiling.
+
+## BloodWorks
+
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).

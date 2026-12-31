@@ -1,0 +1,334 @@
+namespace blood_db
+
+/// Engine-wide limits and page layout constants.
+pub const PAGE_SIZE: u64 = 4096u64
+pub const HEADER_SIZE: u64 = 16u64
+pub const SLOT_SIZE: u64 = 8u64
+pub const MAX_KEY: u64 = 512u64
+pub const MAX_VALUE: u64 = 3000u64
+pub const KIND_FREE: u8 = 0u8
+pub const KIND_LEAF: u8 = 1u8
+pub const KIND_INTERNAL: u8 = 2u8
+pub const DB_MAGIC: u32 = 0x42444C42u32
+pub const DB_VERSION: u32 = 1u32
+
+/// Typed engine error. `code` is stable and machine-readable; `msg` is for humans.
+pub struct DbError {
+    pub code: str,
+    pub msg: str,
+}
+
+pub fn db_error(code: str, msg: str) -> DbError {
+    DbError { code: code.clone(), msg: msg.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers (little-endian). All page layouts are encoded explicitly.
+// ---------------------------------------------------------------------------
+
+pub fn load_u16_le(bytes: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(bytes, at)
+}
+
+pub fn load_u32_le(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at)
+}
+
+pub fn load_u64_le(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+pub fn put_u8(mut bytes: [u8], at: u64, v: u8) {
+    bytes[at] = v
+}
+
+pub fn put_u16_le(mut bytes: [u8], at: u64, v: u16) {
+    bytes[at] = (v & 255u16).to_u8()
+    bytes[at + 1u64] = (v >> 8u16).to_u8()
+}
+
+pub fn put_u32_le(mut bytes: [u8], at: u64, v: u32) {
+    bytes[at] = (v & 255u32).to_u8()
+    bytes[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    bytes[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    bytes[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+pub fn put_u64_le(mut bytes: [u8], at: u64, v: u64) {
+    put_u32_le(mut bytes, at, v.to_u32())
+    put_u32_le(mut bytes, at + 4u64, (v >> 32u64).to_u32())
+}
+
+pub fn bytes_cmp_i32(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        if x < y { return -1i32 }
+        if x > y { return 1i32 }
+    }
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
+    0i32
+}
+
+/// Copies `bytes` into an owned Vec<u8>.
+pub fn bytes_clone(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pager: page 0 is the file header; other pages are 4096-byte slotted pages.
+// ---------------------------------------------------------------------------
+
+pub fn zero_page() -> [u8; 4096] {
+    [0u8; 4096]
+}
+
+/// In-memory page cache. page_id indexes `pages`; allocation reuses free pages.
+pub struct Pager {
+    pub pages: Vec<[u8; 4096]>,
+    pub freelist_head: u32,
+    pub catalog_root: u32,
+    pub meta_root: u32,
+    pub commit_seq: u64,
+    pub next_lsn: u64,
+    pub dirty: Vec<u32>,
+}
+
+pub fn Pager.new() -> Pager {
+    let pages: Vec<[u8; 4096]> = Vec.with_capacity<[u8; 4096]>(64u64)
+    let header: [u8; 4096] = zero_page()
+    put_u32_le(mut header, 0u64, DB_MAGIC)
+    put_u32_le(mut header, 4u64, DB_VERSION)
+    put_u32_le(mut header, 8u64, PAGE_SIZE.to_u32())
+    put_u32_le(mut header, 12u64, 1u32)
+    pages.push(header)
+    Pager {
+        pages: pages,
+        freelist_head: 0u32,
+        catalog_root: 0u32,
+        meta_root: 0u32,
+        commit_seq: 0u64,
+        next_lsn: 0u64,
+        dirty: Vec.new<u32>(),
+    }
+}
+
+pub fn Pager.page_count(p: Pager) -> u32 {
+    p.pages.len().to_u32()
+}
+
+pub fn Pager.mark_dirty(mut p: Pager, id: u32) {
+    p.dirty.push(id)
+}
+
+pub fn Pager.alloc(mut p: Pager) -> u32 {
+    let id: u32 = 0u32
+    if p.freelist_head != 0u32 {
+        id = p.freelist_head
+        let at: u64 = id.to_u64()
+        let next: u32 = load_u32_le(p.pages[at], 0u64)
+        p.freelist_head = next
+        p.pages[at] = zero_page()
+    } else {
+        id = p.pages.len().to_u32()
+        p.pages.push(zero_page())
+    }
+    p.mark_dirty(id)
+    id
+}
+
+/// Frees a page: its first four bytes become the freelist link.
+pub fn Pager.free(mut p: Pager, id: u32) {
+    let at: u64 = id.to_u64()
+    p.pages[at] = zero_page()
+    put_u32_le(mut p.pages[at], 0u64, p.freelist_head)
+    p.freelist_head = id
+    p.mark_dirty(id)
+}
+
+/// Writes the in-memory header fields into page 0.
+pub fn Pager.sync_header(mut p: Pager) {
+    put_u32_le(mut p.pages[0u64], 0u64, DB_MAGIC)
+    put_u32_le(mut p.pages[0u64], 4u64, DB_VERSION)
+    put_u32_le(mut p.pages[0u64], 8u64, PAGE_SIZE.to_u32())
+    let count: u32 = p.pages.len().to_u32()
+    put_u32_le(mut p.pages[0u64], 12u64, count)
+    put_u32_le(mut p.pages[0u64], 16u64, p.freelist_head)
+    put_u32_le(mut p.pages[0u64], 20u64, p.catalog_root)
+    put_u32_le(mut p.pages[0u64], 24u64, p.meta_root)
+    put_u64_le(mut p.pages[0u64], 28u64, p.commit_seq)
+    put_u64_le(mut p.pages[0u64], 36u64, p.next_lsn)
+}
+
+/// Parses page 0 from a snapshot and returns a Pager with the recorded pages.
+/// Trailing pages past `page_count` are ignored.
+pub fn Pager.from_snapshot(bytes: [u8]) -> Pager fails { DbError } {
+    if bytes.len() < PAGE_SIZE {
+        return fail db_error("corrupt", "snapshot shorter than one page")
+    }
+    let magic: u32 = load_u32_le(bytes, 0u64)
+    if magic != DB_MAGIC {
+        return fail db_error("corrupt", "bad snapshot magic")
+    }
+    let ver: u32 = load_u32_le(bytes, 4u64)
+    if ver != DB_VERSION {
+        return fail db_error("corrupt", "unsupported snapshot version")
+    }
+    let psize: u32 = load_u32_le(bytes, 8u64)
+    if psize.to_u64() != PAGE_SIZE {
+        return fail db_error("corrupt", "bad page size in snapshot")
+    }
+    let count: u32 = load_u32_le(bytes, 12u64)
+    if count == 0u32 {
+        return fail db_error("corrupt", "snapshot has no pages")
+    }
+    let need: u64 = count.to_u64() * PAGE_SIZE
+    if bytes.len() < need {
+        return fail db_error("corrupt", "snapshot truncated")
+    }
+    let pages: Vec<[u8; 4096]> = Vec.with_capacity<[u8; 4096]>(count.to_u64())
+    for i in 0..count.to_u64() {
+        let pg: [u8; 4096] = zero_page()
+        let base: u64 = i * PAGE_SIZE
+        for j in 0..PAGE_SIZE {
+            pg[j] = bytes[base + j]
+        }
+        pages.push(pg)
+    }
+    Pager {
+        pages: pages,
+        freelist_head: load_u32_le(bytes, 16u64),
+        catalog_root: load_u32_le(bytes, 20u64),
+        meta_root: load_u32_le(bytes, 24u64),
+        commit_seq: load_u64_le(bytes, 28u64),
+        next_lsn: load_u64_le(bytes, 36u64),
+        dirty: Vec.new<u32>(),
+    }
+}
+
+/// Serializes all pages (header first) into one contiguous byte buffer.
+pub fn Pager.to_snapshot(mut p: Pager) -> Vec<u8> {
+    p.sync_header()
+    let out: Vec<u8> = Vec.with_capacity<u8>(p.pages.len() * PAGE_SIZE)
+    for i in 0..p.pages.len() {
+        out.push_bytes(p.pages[i])
+    }
+    out
+}
+
+/// Applies a replayed page image at `page_id`, extending the page vector as needed.
+pub fn Pager.apply_page_image(mut p: Pager, page_id: u32, image: [u8]) -> bool {
+    if image.len() != PAGE_SIZE { return false }
+    let id: u64 = page_id.to_u64()
+    if id == 0u64 {
+        // Header image carries page count; pages themselves are applied individually.
+        for j in 0..PAGE_SIZE { p.pages[0u64][j] = image[j] }
+        p.freelist_head = load_u32_le(image, 16u64)
+        p.catalog_root = load_u32_le(image, 20u64)
+        p.meta_root = load_u32_le(image, 24u64)
+        p.commit_seq = load_u64_le(image, 28u64)
+        p.next_lsn = load_u64_le(image, 36u64)
+        return true
+    }
+    if page_id == 0xFFFFFFFFu32 { return false }
+    while p.pages.len() <= id {
+        p.pages.push(zero_page())
+    }
+    for j in 0..PAGE_SIZE { p.pages[id][j] = image[j] }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// [u8; 4096] field accessors
+// ---------------------------------------------------------------------------
+
+pub fn page_kind(p: Pager, id: u32) -> u8 {
+    p.pages[id.to_u64()][0u64]
+}
+
+pub fn page_n(p: Pager, id: u32) -> u16 {
+    load_u16_le(p.pages[id.to_u64()], 1u64)
+}
+
+pub fn page_data_off(p: Pager, id: u32) -> u64 {
+    load_u16_le(p.pages[id.to_u64()], 3u64).to_u64()
+}
+
+pub fn page_next(p: Pager, id: u32) -> u32 {
+    load_u32_le(p.pages[id.to_u64()], 8u64)
+}
+
+pub fn page_child0(p: Pager, id: u32) -> u32 {
+    load_u32_le(p.pages[id.to_u64()], 8u64)
+}
+
+pub fn page_init_leaf(mut p: Pager, id: u32, next: u32) {
+    p.pages[id.to_u64()] = zero_page()
+    p.pages[id.to_u64()][0u64] = KIND_LEAF
+    put_u16_le(mut p.pages[id.to_u64()], 3u64, PAGE_SIZE.to_u16())
+    put_u32_le(mut p.pages[id.to_u64()], 8u64, next)
+    p.mark_dirty(id)
+}
+
+pub fn page_init_internal(mut p: Pager, id: u32, child0: u32) {
+    p.pages[id.to_u64()] = zero_page()
+    p.pages[id.to_u64()][0u64] = KIND_INTERNAL
+    put_u16_le(mut p.pages[id.to_u64()], 3u64, PAGE_SIZE.to_u16())
+    put_u32_le(mut p.pages[id.to_u64()], 8u64, child0)
+    p.mark_dirty(id)
+}
+
+pub fn page_set_n(mut p: Pager, id: u32, n: u16) {
+    put_u16_le(mut p.pages[id.to_u64()], 1u64, n)
+}
+
+pub fn page_set_data_off(mut p: Pager, id: u32, off: u64) {
+    put_u16_le(mut p.pages[id.to_u64()], 3u64, off.to_u16())
+}
+
+pub fn page_set_next(mut p: Pager, id: u32, next: u32) {
+    put_u32_le(mut p.pages[id.to_u64()], 8u64, next)
+}
+
+pub fn page_write_bytes(mut p: Pager, id: u32, at: u64, bytes: [u8]) {
+    let base: u64 = id.to_u64()
+    for j in 0..bytes.len() {
+        p.pages[base][at + j] = bytes[j]
+    }
+}
+
+pub fn page_read_u16(p: Pager, id: u32, at: u64) -> u16 {
+    load_u16_le(p.pages[id.to_u64()], at)
+}
+
+pub fn page_read_u32(p: Pager, id: u32, at: u64) -> u32 {
+    load_u32_le(p.pages[id.to_u64()], at)
+}
+
+/// Compares the bytes stored at page offset `off` with `key`; returns -1/0/1.
+pub fn page_key_cmp(p: Pager, id: u32, off: u64, len: u64, key: [u8]) -> i32 {
+    let page: [u8; 4096] = p.pages[id.to_u64()]
+    let n: u64 = if len < key.len() { len } else { key.len() }
+    for i in 0..n {
+        let x: u8 = page[off + i]
+        let y: u8 = key[i]
+        if x < y { return -1i32 }
+        if x > y { return 1i32 }
+    }
+    if len < key.len() { return -1i32 }
+    if len > key.len() { return 1i32 }
+    0i32
+}
+
+pub fn page_key_copy(p: Pager, id: u32, off: u64, len: u64) -> Vec<u8> {
+    let page: [u8; 4096] = p.pages[id.to_u64()]
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push_byte(page[off + i])
+    }
+    out
+}

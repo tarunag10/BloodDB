@@ -1,0 +1,606 @@
+namespace blood_db
+
+pub const TY_INT: u8 = 0u8
+pub const TY_TEXT: u8 = 1u8
+pub const KEY_AUTO: u8 = 0u8
+pub const KEY_INT: u8 = 1u8
+pub const KEY_TEXT: u8 = 2u8
+
+pub struct Column {
+    pub name: str,
+    pub ty: u8,
+    pub pk: bool,
+}
+
+struct Version {
+    seq: u64,
+    deleted: bool,
+    value: Vec<u8>,
+}
+
+struct Txn {
+    id: u64,
+    snapshot: u64,
+    writes: Vec<WriteOp>,
+    active: bool,
+}
+
+struct WriteOp {
+    table: str,
+    key: Vec<u8>,
+    val: Option<Vec<u8>>,
+}
+
+pub struct Table {
+    pub name: str,
+    pub root: u32,
+    pub columns: Vec<Column>,
+    pub key_kind: u8,
+    pub next_rowid: u64,
+    persisted_root: u32,
+    persisted_next_rowid: u64,
+    versions: std.Map<Vec<u8>, Vec<Version>>,
+}
+
+pub struct Db {
+    pub pager: Pager,
+    pub catalog_root: u32,
+    pub tables: Vec<Table>,
+    pub wal: Vec<u8>,
+    txns: std.Map<u64, Txn>,
+    next_txn: u64,
+    pub commits: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Value / row encoding
+// ---------------------------------------------------------------------------
+
+pub enum Value {
+    Null,
+    Int { v: i64 },
+    Text { v: str },
+}
+
+pub fn value_clone(v: Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Int { v } => .Int { v: v },
+        .Text { v } => .Text { v: v.clone() },
+    }
+}
+
+pub fn value_cmp(a: Value, b: Value) -> i32 {
+    match a {
+        .Null => {
+            match b {
+                .Null => 0i32,
+                _ => -1i32,
+            }
+        }
+        .Int { v: x } => {
+            match b {
+                .Int { v: y } => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 },
+                _ => 1i32,
+            }
+        }
+        .Text { v: x } => {
+            match b {
+                .Text { v: y } => {
+                    let xb: Vec<u8> = std.bytes.of_str(x)
+                    let yb: Vec<u8> = std.bytes.of_str(y)
+                    bytes_cmp_i32(xb.view_of(), yb.view_of())
+                },
+                _ => 1i32,
+            }
+        }
+    }
+}
+
+pub fn value_eq(a: Value, b: Value) -> bool {
+    value_cmp(a, b) == 0i32
+}
+
+pub fn encode_row(cols: [Column], vals: [Value]) -> Vec<u8> fails { DbError } {
+    if cols.len() != vals.len() {
+        return fail db_error("column_count", "value count does not match column count")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(cols.len() * 12u64 + 8u64)
+    for i in 0..cols.len() {
+        match vals[i] {
+            .Null => out.push_byte(0u8),
+            .Int { v } => {
+                out.push_byte(1u8)
+                out.push_i64(v)
+            }
+            .Text { v } => {
+                out.push_byte(2u8)
+                let bs: Vec<u8> = std.bytes.of_str(v)
+                out.push_u32_le(bs.len().to_u32())
+                out.push_bytes(bs.view_of())
+            }
+        }
+    }
+    let _ = cols
+    out
+}
+
+pub fn decode_row(cols: [Column], bytes: [u8]) -> Vec<Value> fails { DbError } {
+    let out: Vec<Value> = Vec.with_capacity<Value>(cols.len())
+    let pos: u64 = 0u64
+    for i in 0..cols.len() {
+        if pos >= bytes.len {
+            return fail db_error("corrupt", "row truncated")
+        }
+        let tag: u8 = bytes[pos]
+        pos = pos + 1u64
+        if tag == 0u8 {
+            out.push(.Null)
+        } else if tag == 1u8 {
+            if pos + 8u64 > bytes.len {
+                return fail db_error("corrupt", "row int truncated")
+            }
+            let v: i64 = load_u64_le(bytes, pos).to_i64()
+            pos = pos + 8u64
+            out.push(.Int { v: v })
+        } else if tag == 2u8 {
+            if pos + 4u64 > bytes.len {
+                return fail db_error("corrupt", "row text length truncated")
+            }
+            let len: u64 = load_u32_le(bytes, pos).to_u64()
+            pos = pos + 4u64
+            if pos + len > bytes.len {
+                return fail db_error("corrupt", "row text truncated")
+            }
+            let s: Vec<u8> = Vec.with_capacity<u8>(len)
+            for j in 0..len {
+                s.push_byte(bytes[pos + j])
+            }
+            pos = pos + len
+            out.push(.Text { v: std.text.from_utf8_lossy(s.view_of()) })
+        } else {
+            return fail db_error("corrupt", "unknown row value tag")
+        }
+    }
+    let _ = bytes
+    out
+}
+
+pub fn encode_i64_key(v: i64) -> Vec<u8> {
+    let bits: u64 = v.to_u64() ^ 0x8000000000000000u64
+    let k: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    k.push_u64_be(bits)
+    k
+}
+
+pub fn encode_rowid_key(v: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    k.push_u64_be(v)
+    k
+}
+
+pub fn decode_i64_key(bytes: [u8]) -> i64 {
+    let bits: u64 = std.bytes.load_u64_be(bytes, 0u64) ^ 0x8000000000000000u64
+    bits.to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Catalog
+// ---------------------------------------------------------------------------
+
+pub fn encode_table_meta(t: Table) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64 + t.columns.len() * 16u64)
+    out.push_u32_le(t.root)
+    out.push_u64_le(t.next_rowid)
+    out.push_byte(t.key_kind)
+    out.push_u16_le(t.columns.len().to_u16())
+    for i in 0..t.columns.len() {
+        let nb: Vec<u8> = std.bytes.of_str(t.columns[i].name)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_bytes(nb.view_of())
+        out.push_byte(t.columns[i].ty)
+        out.push_byte(if t.columns[i].pk { 1u8 } else { 0u8 })
+    }
+    out
+}
+
+pub fn decode_table_meta(bytes: [u8]) -> Table fails { DbError } {
+    if bytes.len < 15u64 {
+        return fail db_error("corrupt", "table meta too short")
+    }
+    let root: u32 = load_u32_le(bytes, 0u64)
+    let next_rowid: u64 = load_u64_le(bytes, 4u64)
+    let key_kind: u8 = bytes[12u64]
+    let ncols: u64 = load_u16_le(bytes, 13u64).to_u64()
+    let pos: u64 = 15u64
+    let cols: Vec<Column> = Vec.with_capacity<Column>(ncols)
+    for i in 0..ncols {
+        if pos + 2u64 > bytes.len {
+            return fail db_error("corrupt", "table column name truncated")
+        }
+        let nlen: u64 = load_u16_le(bytes, pos).to_u64()
+        pos = pos + 2u64
+        if pos + nlen + 2u64 > bytes.len {
+            return fail db_error("corrupt", "table column entry truncated")
+        }
+        let nb: Vec<u8> = Vec.with_capacity<u8>(nlen)
+        for j in 0..nlen {
+            nb.push_byte(bytes[pos + j])
+        }
+        pos = pos + nlen
+        let name: str = std.text.from_utf8_lossy(nb.view_of())
+        let ty: u8 = bytes[pos]
+        let pkflag: u8 = bytes[pos + 1u64]
+        pos = pos + 2u64
+        cols.push(Column { name: name, ty: ty, pk: pkflag == 1u8 })
+        let _ = i
+    }
+    Table {
+        name: "",
+        root: root,
+        columns: cols,
+        key_kind: key_kind,
+        next_rowid: next_rowid,
+        persisted_root: root,
+        persisted_next_rowid: next_rowid,
+        versions: std.Map.new<Vec<u8>, Vec<Version>>(),
+    }
+}
+
+pub fn db_table_index(db: Db, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() {
+        if std.text.cmp(db.tables[i].name, name) == .Equal {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn reload_tables(mut db: Db) fails { DbError } {
+    db.tables = Vec.new<Table>()
+    if db.pager.catalog_root == 0u32 { return }
+    let empty: Vec<u8> = Vec.new<u8>()
+    let kvs: Vec<KV> = btree_scan(db.pager, db.pager.catalog_root, empty.view_of(), true, empty.view_of(), true, false, 0u64)
+    for i in 0..kvs.len() {
+        let t: Table = decode_table_meta(kvs[i].val.view_of())?
+        let tt: Table = t
+        tt.name = std.text.from_utf8_lossy(kvs[i].key.view_of())
+        db.tables.push(tt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open / snapshot
+// ---------------------------------------------------------------------------
+
+pub fn Db.new() -> Db {
+    Db {
+        pager: Pager.new(),
+        catalog_root: 0u32,
+        tables: Vec.new<Table>(),
+        wal: Vec.new<u8>(),
+        txns: std.Map.new<u64, Txn>(),
+        next_txn: 1u64,
+        commits: 0u64,
+    }
+}
+
+/// Opens a database from snapshot bytes and a WAL buffer. Committed page images in the WAL
+/// are replayed over the snapshot; a torn tail is ignored.
+pub fn db_open(snapshot: [u8], wal: [u8]) -> Db fails { DbError } {
+    let p: Pager = if snapshot.len == 0u64 { Pager.new() } else { Pager.from_snapshot(snapshot)? }
+    let db: Db = Db {
+        pager: p,
+        catalog_root: 0u32,
+        tables: Vec.new<Table>(),
+        wal: Vec.new<u8>(),
+        txns: std.Map.new<u64, Txn>(),
+        next_txn: 1u64,
+        commits: 0u64,
+    }
+    if wal.len > 0u64 {
+        let stats: ReplayStats = wal_replay_into(mut db.pager, wal)
+        let valid: u64 = wal.len - stats.torn_bytes
+        for i in 0..valid {
+            db.wal.push_byte(wal[i])
+        }
+        let count: u64 = load_u32_le(db.pager.pages[0u64], 12u64).to_u64()
+        while db.pager.pages.len() < count {
+            db.pager.pages.push(zero_page())
+        }
+    }
+    db.catalog_root = db.pager.catalog_root
+    reload_tables(mut db)?
+    db
+}
+
+pub fn db_snapshot(mut db: Db) -> Vec<u8> {
+    db.pager.to_snapshot()
+}
+
+// ---------------------------------------------------------------------------
+// DDL
+// ---------------------------------------------------------------------------
+
+pub fn db_create_table(mut db: Db, name: str, cols: [Column]) -> () fails { DbError } {
+    if name.len == 0u64 {
+        return fail db_error("bad_name", "table name is required")
+    }
+    if cols.len == 0u64 {
+        return fail db_error("bad_columns", "table needs at least one column")
+    }
+    if db_table_index(db, name) is .Some(_) {
+        return fail db_error("table_exists", "table already exists")
+    }
+    let pk_count: u64 = 0u64
+    let pk_ty: u8 = TY_INT
+    for i in 0..cols.len() {
+        for j in i + 1u64..cols.len() {
+            if std.text.cmp(cols[i].name, cols[j].name) == .Equal {
+                return fail db_error("duplicate_column", "duplicate column name")
+            }
+        }
+        if cols[i].pk {
+            pk_count = pk_count + 1u64
+            pk_ty = cols[i].ty
+        }
+    }
+    if pk_count > 1u64 {
+        return fail db_error("multiple_pk", "table has more than one PRIMARY KEY")
+    }
+    let kind: u8 = KEY_AUTO
+    if pk_count == 1u64 {
+        if pk_ty == TY_INT { kind = KEY_INT } else { kind = KEY_TEXT }
+    }
+    let root: u32 = db.pager.alloc()
+    page_init_leaf(mut db.pager, root, 0u32)
+    let cols_owned: Vec<Column> = Vec.with_capacity<Column>(cols.len)
+    for i in 0..cols.len() {
+        cols_owned.push(Column { name: cols[i].name.clone(), ty: cols[i].ty, pk: cols[i].pk })
+    }
+    let t: Table = Table {
+        name: name.clone(),
+        root: root,
+        columns: cols_owned,
+        key_kind: kind,
+        next_rowid: 1u64,
+        persisted_root: root,
+        persisted_next_rowid: 1u64,
+        versions: std.Map.new<Vec<u8>, Vec<Version>>(),
+    }
+    let meta: Vec<u8> = encode_table_meta(t)
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let res: PutResult = btree_put(mut db.pager, db.catalog_root, name_bytes.view_of(), meta.view_of())?
+    db.catalog_root = res.root
+    db.pager.catalog_root = res.root
+    db.tables.push(t)
+    db_log_dirty(mut db)
+}
+
+// ---------------------------------------------------------------------------
+// WAL logging of dirty pages
+// ---------------------------------------------------------------------------
+
+priv fn db_log_dirty(mut db: Db) {
+    if db.pager.dirty.len() == 0u64 { return }
+    let seen: std.Set<u32> = std.Set.new<u32>()
+    let pages: Vec<u32> = Vec.with_capacity<u32>(db.pager.dirty.len() + 1u64)
+    for i in 0..db.pager.dirty.len() {
+        let id: u32 = db.pager.dirty[i]
+        if seen.insert(id) {
+            pages.push(id)
+        }
+    }
+    if !seen.contains(0u32) {
+        pages.push(0u32)
+    }
+    let records: u64 = pages.len() + 2u64
+    let lsn0: u64 = db.pager.next_lsn
+    db.pager.next_lsn = lsn0 + records
+    db.pager.sync_header()
+    let lsn: u64 = lsn0
+    let empty: Vec<u8> = Vec.new<u8>()
+    let wr_begin: Vec<u8> = wal_encode_record(lsn, WK_BEGIN, empty.view_of())
+    db.wal.push_bytes(wr_begin.view_of())
+    lsn = lsn + 1u64
+    for i in 0..pages.len() {
+        let pid: u32 = pages[i]
+        let payload: Vec<u8> = wal_page_payload_bytes(pid, db.pager.pages[pid.to_u64()])
+        let wr: Vec<u8> = wal_encode_record(lsn, WK_PAGE_IMAGE, payload.view_of())
+        db.wal.push_bytes(wr.view_of())
+        lsn = lsn + 1u64
+    }
+    let wr_commit: Vec<u8> = wal_encode_record(lsn, WK_COMMIT, empty.view_of())
+    db.wal.push_bytes(wr_commit.view_of())
+    db.pager.dirty = Vec.new<u32>()
+}
+
+// ---------------------------------------------------------------------------
+// Transactions (snapshot isolation: per-key version chains, write-write conflict check)
+// ---------------------------------------------------------------------------
+
+pub fn db_begin(mut db: Db) -> u64 {
+    let id: u64 = db.next_txn
+    db.next_txn = id + 1u64
+    let t: Txn = Txn {
+        id: id,
+        snapshot: db.pager.commit_seq,
+        writes: Vec.new<WriteOp>(),
+        active: true,
+    }
+    db.txns.insert(id, t)
+    id
+}
+
+priv fn take_txn(mut db: Db, id: u64) -> Txn fails { DbError } {
+    match db.txns.remove(id) {
+        .Some(t) => t,
+        .None => fail db_error("no_txn", "unknown transaction id"),
+    }
+}
+
+pub fn db_txn_put(mut db: Db, txn_id: u64, table: str, key: [u8], val: [u8]) -> () fails { DbError } {
+    if key.len > MAX_KEY {
+        return fail db_error("key_too_large", "key exceeds 512 bytes")
+    }
+    if val.len > MAX_VALUE {
+        return fail db_error("value_too_large", "value exceeds 3000 bytes")
+    }
+    if db_table_index(db, table) is .None {
+        return fail db_error("no_table", "unknown table")
+    }
+    let t: Txn = take_txn(mut db, txn_id)?
+    t.writes.push(WriteOp { table: table.clone(), key: bytes_clone(key), val: .Some(bytes_clone(val)) })
+    db.txns.insert(txn_id, t)
+}
+
+pub fn db_txn_delete(mut db: Db, txn_id: u64, table: str, key: [u8]) -> () fails { DbError } {
+    if key.len > MAX_KEY {
+        return fail db_error("key_too_large", "key exceeds 512 bytes")
+    }
+    if db_table_index(db, table) is .None {
+        return fail db_error("no_table", "unknown table")
+    }
+    let t: Txn = take_txn(mut db, txn_id)?
+    t.writes.push(WriteOp { table: table.clone(), key: bytes_clone(key), val: .None })
+    db.txns.insert(txn_id, t)
+}
+
+priv fn history_get(db: Db, ti: u64, key: [u8], snapshot: u64) -> Option<Vec<u8>> {
+    let chain_opt: Option<Vec<Version>> = db.tables[ti].versions.lookup(bytes_clone(key))
+    match chain_opt {
+        .None => .None,
+        .Some(chain) => {
+            let found: i64 = -1i64
+            for j in 0..chain.len() {
+                if chain[j].seq <= snapshot {
+                    found = j.to_i64()
+                }
+            }
+            if found < 0i64 { return .None }
+            let v: Version = chain[found.to_u64()]
+            if v.deleted { .None } else { .Some(v.value.clone()) }
+        }
+    }
+}
+
+pub fn db_txn_get(db: Db, txn_id: u64, table: str, key: [u8]) -> Option<Vec<u8>> fails { DbError } {
+    let t: Txn = match db.txns.lookup(txn_id) {
+        .Some(t) => t,
+        .None => return fail db_error("no_txn", "unknown transaction id"),
+    }
+    // read-your-writes
+    let i: u64 = t.writes.len()
+    loop {
+        if i == 0u64 { break }
+        i = i - 1u64
+        let w: WriteOp = t.writes[i]
+        if std.text.cmp(w.table, table) == .Equal && bytes_cmp_i32(w.key.view_of(), key) == 0i32 {
+            match w.val {
+                .Some(v) => return .Some(v.clone()),
+                .None => return .None,
+            }
+        }
+    }
+    let ti: u64 = match db_table_index(db, table) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if t.snapshot == db.pager.commit_seq {
+        return btree_get(db.pager, db.tables[ti].root, key)
+    }
+    history_get(db, ti, key, t.snapshot)
+}
+
+/// Commits a transaction. Rejects with `conflict` when another transaction committed a version
+/// of a written key after this transaction's snapshot was taken.
+pub fn db_commit(mut db: Db, txn_id: u64) -> u64 fails { DbError } {
+    let t: Txn = take_txn(mut db, txn_id)?
+    let newseq: u64 = db.pager.commit_seq + 1u64
+    // conflict pass
+    for i in 0..t.writes.len() {
+        let w: WriteOp = t.writes[i]
+        let ti: u64 = match db_table_index(db, w.table) {
+            .Some(x) => x,
+            .None => return fail db_error("no_table", "unknown table"),
+        }
+        let chain_opt: Option<Vec<Version>> = db.tables[ti].versions.lookup(w.key.clone())
+        if chain_opt is .Some(chain) {
+            if chain.len() > 0u64 {
+                if chain[chain.len() - 1u64].seq > t.snapshot {
+                    return fail db_error("conflict", "write-write conflict on key")
+                }
+            }
+        }
+    }
+    // apply pass
+    for i in 0..t.writes.len() {
+        let w: WriteOp = t.writes[i]
+        let ti: u64 = match db_table_index(db, w.table) {
+            .Some(x) => x,
+            .None => return fail db_error("no_table", "unknown table"),
+        }
+        let root: u32 = db.tables[ti].root
+        // baseline version for keys that had no in-memory history yet
+        let chain: Vec<Version> = match db.tables[ti].versions.lookup(w.key.clone()) {
+            .Some(c) => c.clone(),
+            .None => Vec.new<Version>(),
+        }
+        if chain.len() == 0u64 {
+            let old: Option<Vec<u8>> = btree_get(db.pager, root, w.key.view_of())
+            match old {
+                .Some(v) => chain.push(Version { seq: 0u64, deleted: false, value: v }),
+                .None => chain.push(Version { seq: 0u64, deleted: true, value: Vec.new<u8>() }),
+            }
+        }
+        match w.val {
+            .Some(v) => {
+                chain.push(Version { seq: newseq, deleted: false, value: v.clone() })
+                let res: PutResult = btree_put(mut db.pager, root, w.key.view_of(), v.view_of())?
+                root = res.root
+            }
+            .None => {
+                chain.push(Version { seq: newseq, deleted: true, value: Vec.new<u8>() })
+                let _ = btree_delete(mut db.pager, root, w.key.view_of())
+            }
+        }
+        db.tables[ti].root = root
+        db.tables[ti].versions.insert(w.key.clone(), chain)
+    }
+    // persist catalog metadata for tables whose root or rowid counter changed
+    let touched: std.Set<u64> = std.Set.new<u64>()
+    for i in 0..t.writes.len() {
+        if db_table_index(db, t.writes[i].table) is .Some(ti) {
+            if touched.insert(ti) {
+                let need_meta: bool = db.tables[ti].root != db.tables[ti].persisted_root ||
+                    db.tables[ti].next_rowid != db.tables[ti].persisted_next_rowid
+                if need_meta {
+                    let meta: Vec<u8> = encode_table_meta(db.tables[ti])
+                    let nb: Vec<u8> = std.bytes.of_str(db.tables[ti].name)
+                    let res: PutResult = btree_put(mut db.pager, db.catalog_root, nb.view_of(), meta.view_of())?
+                    db.catalog_root = res.root
+                    db.pager.catalog_root = res.root
+                    db.tables[ti].persisted_root = db.tables[ti].root
+                    db.tables[ti].persisted_next_rowid = db.tables[ti].next_rowid
+                }
+            }
+        }
+    }
+    db.pager.commit_seq = newseq
+    db.commits = db.commits + 1u64
+    db_log_dirty(mut db)
+    newseq
+}
+
+pub fn db_abort(mut db: Db, txn_id: u64) {
+    let _ = db.txns.remove(txn_id)
+    db.pager.dirty = Vec.new<u32>() // aborted txn never touched pages
+}
+
+pub fn db_latest_get(db: Db, table: str, key: [u8]) -> Option<Vec<u8>> {
+    let ti: u64 = match db_table_index(db, table) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    btree_get(db.pager, db.tables[ti].root, key)
+}

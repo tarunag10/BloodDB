@@ -1,0 +1,444 @@
+namespace blood_db
+
+/// A key/value pair materialized from the tree.
+pub struct KV {
+    pub key: Vec<u8>,
+    pub val: Vec<u8>,
+}
+
+struct LeafEntry {
+    key: Vec<u8>,
+    val: Vec<u8>,
+}
+
+struct IntEntry {
+    key: Vec<u8>,
+    child: u32,
+}
+
+pub struct PutResult {
+    pub root: u32,
+    pub inserted: bool,
+}
+
+struct InsertRet {
+    split: bool,
+    key: Vec<u8>,
+    right: u32,
+    inserted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Page decoding / encoding
+// ---------------------------------------------------------------------------
+
+pub fn leaf_slot_key_off(p: Pager, id: u32, i: u64) -> u64 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u16(p, id, s).to_u64()
+}
+
+pub fn leaf_slot_key_len(p: Pager, id: u32, i: u64) -> u64 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u16(p, id, s + 2u64).to_u64()
+}
+
+pub fn leaf_slot_val_off(p: Pager, id: u32, i: u64) -> u64 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u16(p, id, s + 4u64).to_u64()
+}
+
+pub fn leaf_slot_val_len(p: Pager, id: u32, i: u64) -> u64 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u16(p, id, s + 6u64).to_u64()
+}
+
+pub fn int_slot_key_off(p: Pager, id: u32, i: u64) -> u64 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u16(p, id, s).to_u64()
+}
+
+pub fn int_slot_key_len(p: Pager, id: u32, i: u64) -> u64 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u16(p, id, s + 2u64).to_u64()
+}
+
+pub fn int_slot_child(p: Pager, id: u32, i: u64) -> u32 {
+    let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+    page_read_u32(p, id, s + 4u64)
+}
+
+priv fn decode_leaf(p: Pager, id: u32) -> Vec<LeafEntry> {
+    let n: u64 = page_n(p, id).to_u64()
+    let out: Vec<LeafEntry> = Vec.with_capacity<LeafEntry>(n)
+    for i in 0..n {
+        let koff: u64 = leaf_slot_key_off(p, id, i)
+        let klen: u64 = leaf_slot_key_len(p, id, i)
+        let voff: u64 = leaf_slot_val_off(p, id, i)
+        let vlen: u64 = leaf_slot_val_len(p, id, i)
+        out.push(LeafEntry {
+            key: page_key_copy(p, id, koff, klen),
+            val: page_key_copy(p, id, voff, vlen),
+        })
+    }
+    out
+}
+
+priv fn decode_internal(p: Pager, id: u32, child0: u32) -> Vec<IntEntry> {
+    let n: u64 = page_n(p, id).to_u64()
+    let out: Vec<IntEntry> = Vec.with_capacity<IntEntry>(n)
+    for i in 0..n {
+        let koff: u64 = int_slot_key_off(p, id, i)
+        let klen: u64 = int_slot_key_len(p, id, i)
+        out.push(IntEntry {
+            key: page_key_copy(p, id, koff, klen),
+            child: int_slot_child(p, id, i),
+        })
+    }
+    let _ = child0
+    out
+}
+
+priv fn leaf_fits(entries: [LeafEntry]) -> bool {
+    let need: u64 = HEADER_SIZE + entries.len() * SLOT_SIZE
+    let total: u64 = need
+    for i in 0..entries.len() {
+        total += entries[i].key.len() + entries[i].val.len()
+    }
+    total <= PAGE_SIZE
+}
+
+/// Encodes a leaf page. Caller must ensure `leaf_fits(entries)`.
+priv fn encode_leaf(entries: [LeafEntry], next: u32) -> [u8; 4096] {
+    let pg: [u8; 4096] = zero_page()
+    pg[0u64] = KIND_LEAF
+    let n: u16 = entries.len().to_u16()
+    put_u16_le(mut pg, 1u64, n)
+    put_u32_le(mut pg, 8u64, next)
+    let off: u64 = PAGE_SIZE
+    for i in 0..entries.len() {
+        let klen: u64 = entries[i].key.len()
+        let vlen: u64 = entries[i].val.len()
+        off = off - klen - vlen
+        for j in 0..klen {
+            pg[off + j] = entries[i].key[j]
+        }
+        for j in 0..vlen {
+            pg[off + klen + j] = entries[i].val[j]
+        }
+        let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+        put_u16_le(mut pg, s, off.to_u16())
+        put_u16_le(mut pg, s + 2u64, klen.to_u16())
+        put_u16_le(mut pg, s + 4u64, (off + klen).to_u16())
+        put_u16_le(mut pg, s + 6u64, vlen.to_u16())
+    }
+    put_u16_le(mut pg, 3u64, off.to_u16())
+    pg
+}
+
+priv fn internal_fits(entries: [IntEntry]) -> bool {
+    let need: u64 = HEADER_SIZE + entries.len() * SLOT_SIZE
+    let total: u64 = need
+    for i in 0..entries.len() {
+        total += entries[i].key.len()
+    }
+    total <= PAGE_SIZE
+}
+
+priv fn encode_internal(entries: [IntEntry], child0: u32) -> [u8; 4096] {
+    let pg: [u8; 4096] = zero_page()
+    pg[0u64] = KIND_INTERNAL
+    let n: u16 = entries.len().to_u16()
+    put_u16_le(mut pg, 1u64, n)
+    put_u32_le(mut pg, 8u64, child0)
+    let off: u64 = PAGE_SIZE
+    for i in 0..entries.len() {
+        let klen: u64 = entries[i].key.len()
+        off = off - klen
+        for j in 0..klen {
+            pg[off + j] = entries[i].key[j]
+        }
+        let s: u64 = HEADER_SIZE + i * SLOT_SIZE
+        put_u16_le(mut pg, s, off.to_u16())
+        put_u16_le(mut pg, s + 2u64, klen.to_u16())
+        put_u32_le(mut pg, s + 4u64, entries[i].child)
+    }
+    put_u16_le(mut pg, 3u64, off.to_u16())
+    pg
+}
+
+// ---------------------------------------------------------------------------
+// Search / routing
+// ---------------------------------------------------------------------------
+
+/// Returns (index of first entry >= key, exact match).
+pub fn leaf_lower_bound(p: Pager, id: u32, key: [u8]) -> (u64, bool) {
+    let lo: u64 = 0u64
+    let hi: u64 = page_n(p, id).to_u64()
+    loop {
+        if lo >= hi { break }
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let koff: u64 = leaf_slot_key_off(p, id, mid)
+        let klen: u64 = leaf_slot_key_len(p, id, mid)
+        let c: i32 = page_key_cmp(p, id, koff, klen, key)
+        if c == 0i32 {
+            return (mid, true)
+        }
+        if c < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    (lo, false)
+}
+
+/// Number of separators <= key; also the child index to follow (0..=n).
+pub fn internal_route(p: Pager, id: u32, key: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = page_n(p, id).to_u64()
+    loop {
+        if lo >= hi { break }
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let koff: u64 = int_slot_key_off(p, id, mid)
+        let klen: u64 = int_slot_key_len(p, id, mid)
+        let c: i32 = page_key_cmp(p, id, koff, klen, key)
+        if c <= 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Leaf page id that would contain `key`.
+priv fn find_leaf(p: Pager, root: u32, key: [u8]) -> u32 {
+    let id: u32 = root
+    loop {
+        let kind: u8 = page_kind(p, id)
+        if kind != KIND_INTERNAL { return id }
+        let idx: u64 = internal_route(p, id, key)
+        if idx == 0u64 {
+            id = page_child0(p, id)
+        } else {
+            id = int_slot_child(p, id, idx - 1u64)
+        }
+    }
+    id
+}
+
+/// First leaf page in the tree (leftmost).
+pub fn first_leaf(p: Pager, root: u32) -> u32 {
+    let id: u32 = root
+    loop {
+        if page_kind(p, id) != KIND_INTERNAL { return id }
+        id = page_child0(p, id)
+    }
+    id
+}
+
+pub fn btree_get(p: Pager, root: u32, key: [u8]) -> Option<Vec<u8>> {
+    if root == 0u32 { return .None }
+    let id: u32 = find_leaf(p, root, key)
+    let (idx, found) = leaf_lower_bound(p, id, key)
+    if !found { return .None }
+    let voff: u64 = leaf_slot_val_off(p, id, idx)
+    let vlen: u64 = leaf_slot_val_len(p, id, idx)
+    .Some(page_key_copy(p, id, voff, vlen))
+}
+
+// ---------------------------------------------------------------------------
+// Insert with splits
+// ---------------------------------------------------------------------------
+
+priv fn vec_int_insert(mut v: Vec<IntEntry>, idx: u64, move e: IntEntry) {
+    if idx >= v.len() {
+        v.push(e)
+    } else {
+        let _ = try { v.insert(idx, e)? } catch { std.NotFound { .. } => () }
+    }
+}
+
+priv fn leaf_insert(mut p: Pager, id: u32, key: [u8], val: [u8]) -> InsertRet fails { DbError } {
+    let next: u32 = page_next(p, id)
+    let (idx, found) = leaf_lower_bound(p, id, key)
+    let ents: Vec<LeafEntry> = decode_leaf(p, id)
+    let inserted: bool = !found
+    if found {
+        ents[idx].val = bytes_clone(val)
+    } else {
+        let e: LeafEntry = LeafEntry { key: bytes_clone(key), val: bytes_clone(val) }
+        if idx >= ents.len() {
+            ents.push(e)
+        } else {
+            let _ = try { ents.insert(idx, e)? } catch { std.NotFound { .. } => () }
+        }
+    }
+    if leaf_fits(ents.view_of()) {
+        p.pages[id.to_u64()] = encode_leaf(ents.view_of(), next)
+        p.mark_dirty(id)
+        return InsertRet { split: false, key: Vec.new<u8>(), right: 0u32, inserted: inserted }
+    }
+    let mid: u64 = ents.len() / 2u64
+    let left: Vec<LeafEntry> = Vec.with_capacity<LeafEntry>(mid)
+    let right: Vec<LeafEntry> = Vec.with_capacity<LeafEntry>(ents.len() - mid)
+    for i in 0..ents.len() {
+        if i < mid {
+            left.push(LeafEntry { key: ents[i].key.clone(), val: ents[i].val.clone() })
+        } else {
+            right.push(LeafEntry { key: ents[i].key.clone(), val: ents[i].val.clone() })
+        }
+    }
+    let promoted: Vec<u8> = right[0u64].key.clone()
+    let right_id: u32 = p.alloc()
+    p.pages[id.to_u64()] = encode_leaf(left.view_of(), right_id)
+    p.pages[right_id.to_u64()] = encode_leaf(right.view_of(), next)
+    p.mark_dirty(id)
+    p.mark_dirty(right_id)
+    InsertRet { split: true, key: promoted, right: right_id, inserted: inserted }
+}
+
+priv fn insert_rec(mut p: Pager, id: u32, key: [u8], val: [u8]) -> InsertRet fails { DbError } {
+    let kind: u8 = page_kind(p, id)
+    if kind == KIND_LEAF {
+        return leaf_insert(mut p, id, key, val)?
+    }
+    let idx: u64 = internal_route(p, id, key)
+    let child0: u32 = page_child0(p, id)
+    let child: u32 = if idx == 0u64 { child0 } else { int_slot_child(p, id, idx - 1u64) }
+    let cret: InsertRet = insert_rec(mut p, child, key, val)?
+    if !cret.split {
+        return InsertRet { split: false, key: Vec.new<u8>(), right: 0u32, inserted: cret.inserted }
+    }
+    let ents: Vec<IntEntry> = decode_internal(p, id, child0)
+    vec_int_insert(mut ents, idx, IntEntry { key: cret.key.clone(), child: cret.right })
+    if internal_fits(ents.view_of()) {
+        p.pages[id.to_u64()] = encode_internal(ents.view_of(), child0)
+        p.mark_dirty(id)
+        return InsertRet { split: false, key: Vec.new<u8>(), right: 0u32, inserted: cret.inserted }
+    }
+    let total: u64 = ents.len()
+    let mid: u64 = total / 2u64
+    let promoted: Vec<u8> = ents[mid].key.clone()
+    let left: Vec<IntEntry> = Vec.with_capacity<IntEntry>(mid)
+    let right: Vec<IntEntry> = Vec.with_capacity<IntEntry>(total - mid - 1u64)
+    for i in 0..total {
+        if i < mid {
+            left.push(IntEntry { key: ents[i].key.clone(), child: ents[i].child })
+        }
+        if i > mid {
+            right.push(IntEntry { key: ents[i].key.clone(), child: ents[i].child })
+        }
+    }
+    let right_child0: u32 = ents[mid].child
+    let right_id: u32 = p.alloc()
+    p.pages[id.to_u64()] = encode_internal(left.view_of(), child0)
+    p.pages[right_id.to_u64()] = encode_internal(right.view_of(), right_child0)
+    p.mark_dirty(id)
+    p.mark_dirty(right_id)
+    InsertRet { split: true, key: promoted, right: right_id, inserted: cret.inserted }
+}
+
+pub fn btree_put(mut p: Pager, root: u32, key: [u8], val: [u8]) -> PutResult fails { DbError } {
+    if key.len() > MAX_KEY {
+        return fail db_error("key_too_large", "key exceeds 512 bytes")
+    }
+    if val.len() > MAX_VALUE {
+        return fail db_error("value_too_large", "value exceeds 3000 bytes")
+    }
+    if root == 0u32 {
+        let id: u32 = p.alloc()
+        let ents: Vec<LeafEntry> = Vec.new<LeafEntry>()
+        ents.push(LeafEntry { key: bytes_clone(key), val: bytes_clone(val) })
+        p.pages[id.to_u64()] = encode_leaf(ents.view_of(), 0u32)
+        p.mark_dirty(id)
+        return PutResult { root: id, inserted: true }
+    }
+    let ret: InsertRet = insert_rec(mut p, root, key, val)?
+    if !ret.split {
+        return PutResult { root: root, inserted: ret.inserted }
+    }
+    let new_root: u32 = p.alloc()
+    let ents: Vec<IntEntry> = Vec.new<IntEntry>()
+    ents.push(IntEntry { key: ret.key.clone(), child: ret.right })
+    p.pages[new_root.to_u64()] = encode_internal(ents.view_of(), root)
+    p.mark_dirty(new_root)
+    PutResult { root: new_root, inserted: ret.inserted }
+}
+
+// ---------------------------------------------------------------------------
+// Delete (tombstone: entry removed; empty leaves stay linked)
+// ---------------------------------------------------------------------------
+
+pub fn btree_delete(mut p: Pager, root: u32, key: [u8]) -> bool {
+    if root == 0u32 { return false }
+    let id: u32 = find_leaf(p, root, key)
+    let (idx, found) = leaf_lower_bound(p, id, key)
+    if !found { return false }
+    let next: u32 = page_next(p, id)
+    let ents: Vec<LeafEntry> = decode_leaf(p, id)
+    let _ = ents.try_remove(idx)
+    p.pages[id.to_u64()] = encode_leaf(ents.view_of(), next)
+    p.mark_dirty(id)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Ordered range scan: seek low, walk the leaf sibling chain
+// ---------------------------------------------------------------------------
+
+pub fn btree_scan(p: Pager, root: u32, low: [u8], low_incl: bool, high: [u8], high_incl: bool, has_high: bool, limit: u64) -> Vec<KV> {
+    let out: Vec<KV> = Vec.new<KV>()
+    if root == 0u32 { return out }
+    let id: u32 = find_leaf(p, root, low)
+    let start: u64 = 0u64
+    if page_kind(p, id) == KIND_LEAF {
+        let (idx, found) = leaf_lower_bound(p, id, low)
+        if found && !low_incl {
+            start = idx + 1u64
+        } else {
+            start = idx
+        }
+    }
+    let leaf_id: u32 = id
+    let s: u64 = start
+    loop {
+        if page_kind(p, leaf_id) != KIND_LEAF { break }
+        let n: u64 = page_n(p, leaf_id).to_u64()
+        while s < n {
+            let koff: u64 = leaf_slot_key_off(p, leaf_id, s)
+            let klen: u64 = leaf_slot_key_len(p, leaf_id, s)
+            let koff_abs: u64 = koff
+            // Compare against high bound directly on the page.
+            if has_high {
+                let c: i32 = page_key_cmp(p, leaf_id, koff_abs, klen, high)
+                if c > 0i32 || (c == 0i32 && !high_incl) {
+                    return out
+                }
+            }
+            let voff: u64 = leaf_slot_val_off(p, leaf_id, s)
+            let vlen: u64 = leaf_slot_val_len(p, leaf_id, s)
+            out.push(KV {
+                key: page_key_copy(p, leaf_id, koff, klen),
+                val: page_key_copy(p, leaf_id, voff, vlen),
+            })
+            if limit > 0u64 && out.len() >= limit {
+                return out
+            }
+            s = s + 1u64
+        }
+        let next: u32 = page_next(p, leaf_id)
+        if next == 0u32 { break }
+        leaf_id = next
+        s = 0u64
+        id = leaf_id
+    }
+    let _ = id
+    out
+}
+
+/// Counts entries in the tree (walks all leaves; used for tests/stats).
+pub fn btree_count(p: Pager, root: u32) -> u64 {
+    if root == 0u32 { return 0u64 }
+    let leaf_id: u32 = first_leaf(p, root)
+    let total: u64 = 0u64
+    loop {
+        total += page_n(p, leaf_id).to_u64()
+        let next: u32 = page_next(p, leaf_id)
+        if next == 0u32 { break }
+        leaf_id = next
+    }
+    total
+}

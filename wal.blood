@@ -1,0 +1,224 @@
+namespace blood_db
+
+/// WAL record kinds.
+pub const WK_BEGIN: u8 = 1u8
+pub const WK_COMMIT: u8 = 2u8
+pub const WK_PAGE_IMAGE: u8 = 3u8
+pub const WK_ABORT: u8 = 4u8
+
+/// Record envelope: [u32 len][u32 crc32][u64 lsn][u8 kind][payload].
+/// `len` is the body size (8 + 1 + payload.len()); CRC32 covers lsn|kind|payload.
+pub const WAL_HEADER: u64 = 16u64
+
+priv fn build_crc_table() -> [u32; 256] {
+    let t: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let c: u32 = i.to_u32()
+        for j in 0..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xEDB88320u32
+            } else {
+                c = c >> 1u32
+            }
+        }
+        t[i] = c
+    }
+    t
+}
+
+pub const CRC_TABLE: [u32; 256] = build_crc_table()
+
+/// Table-driven IEEE CRC32 (polynomial 0xEDB88320, reflected).
+pub fn crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..bytes.len {
+        let b: u32 = bytes[i].to_u32()
+        let idx: u64 = ((crc ^ b) & 255u32).to_u64()
+        crc = CRC_TABLE[idx] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+pub fn crc32_from(crc: u32, bytes: [u8]) -> u32 {
+    let c: u32 = crc
+    for i in 0..bytes.len {
+        let b: u32 = bytes[i].to_u32()
+        let idx: u64 = ((c ^ b) & 255u32).to_u64()
+        c = CRC_TABLE[idx] ^ (c >> 8u32)
+    }
+    c
+}
+
+pub struct WalRecord {
+    pub lsn: u64,
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+pub struct WalScan {
+    pub records: Vec<WalRecord>,
+    pub torn_bytes: u64,
+}
+
+/// Encodes one record. The body is built first so CRC32 covers lsn, kind and payload.
+pub fn wal_encode_record(lsn: u64, kind: u8, payload: [u8]) -> Vec<u8> {
+    let body_len: u64 = 8u64 + 1u64 + payload.len
+    let body: Vec<u8> = Vec.with_capacity<u8>(body_len)
+    body.push_u64_le(lsn)
+    body.push_byte(kind)
+    body.push_bytes(payload)
+    let crc: u32 = crc32(body.view_of())
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + body_len)
+    out.push_u32_le(body_len.to_u32())
+    out.push_u32_le(crc)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Scans a WAL buffer. A short/corrupt last record (torn tail) is ignored and its byte
+/// count reported; records before it are kept.
+pub fn wal_scan(bytes: [u8]) -> WalScan {
+    let records: Vec<WalRecord> = Vec.new<WalRecord>()
+    let pos: u64 = 0u64
+    let torn: u64 = 0u64
+    loop {
+        if pos + 8u64 > bytes.len {
+            torn = bytes.len - pos
+            break
+        }
+        let blen: u64 = load_u32_le(bytes, pos).to_u64()
+        if blen < 9u64 {
+            torn = bytes.len - pos
+            break
+        }
+        let end: u64 = pos + 8u64 + blen
+        if end > bytes.len {
+            torn = bytes.len - pos
+            break
+        }
+        let want_crc: u32 = load_u32_le(bytes, pos + 4u64)
+        let body_start: u64 = pos + 8u64
+        let body: Vec<u8> = Vec.with_capacity<u8>(blen)
+        for i in 0..blen {
+            body.push_byte(bytes[body_start + i])
+        }
+        let got_crc: u32 = crc32(body.view_of())
+        if got_crc != want_crc {
+            torn = bytes.len - pos
+            break
+        }
+        let lsn: u64 = load_u64_le(bytes, body_start)
+        let kind: u8 = bytes[body_start + 8u64]
+        let payload: Vec<u8> = Vec.with_capacity<u8>(blen - 9u64)
+        for i in 9u64..blen {
+            payload.push_byte(bytes[body_start + i])
+        }
+        records.push(WalRecord { lsn: lsn, kind: kind, payload: payload })
+        pos = end
+    }
+    WalScan { records: records, torn_bytes: torn }
+}
+
+pub fn wal_page_payload_bytes(page_id: u32, image: [u8]) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(4u64 + image.len)
+    p.push_u32_le(page_id)
+    p.push_bytes(image)
+    p
+}
+
+pub fn wal_page_payload(page_id: u32, image: [u8]) -> Vec<u8> {
+    wal_page_payload_bytes(page_id, image)
+}
+
+pub struct ReplayStats {
+    pub commits: u64,
+    pub page_images: u64,
+    pub records: u64,
+    pub torn_bytes: u64,
+}
+
+/// Replays committed page images into `p`. A transaction's images are applied only when its
+/// Commit record is seen; Abort discards them, and an unterminated transaction at EOF is ignored.
+pub fn wal_replay_into(mut p: Pager, log: [u8]) -> ReplayStats {
+    let scan: WalScan = wal_scan(log)
+    let pending_id: Vec<u32> = Vec.new<u32>()
+    let pending_img: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let active: bool = false
+    let commits: u64 = 0u64
+    let images: u64 = 0u64
+    for i in 0..scan.records.len() {
+        let kind: u8 = scan.records[i].kind
+        if kind == WK_BEGIN {
+            pending_id.clear()
+            pending_img.clear()
+            active = true
+        } else if kind == WK_PAGE_IMAGE {
+            if active && scan.records[i].payload.len() >= 4u64 {
+                let pid: u32 = load_u32_le(scan.records[i].payload.view_of(), 0u64)
+                let img: Vec<u8> = Vec.with_capacity<u8>(PAGE_SIZE)
+                for j in 0..PAGE_SIZE {
+                    if 4u64 + j < scan.records[i].payload.len() {
+                        img.push_byte(scan.records[i].payload[4u64 + j])
+                    }
+                }
+                if img.len() == PAGE_SIZE {
+                    pending_id.push(pid)
+                    pending_img.push(img)
+                }
+            }
+        } else if kind == WK_COMMIT {
+            if active {
+                for j in 0..pending_id.len() {
+                    let img: Vec<u8> = pending_img[j].clone()
+                    if p.apply_page_image(pending_id[j], img.view_of()) {
+                        images = images + 1u64
+                    }
+                }
+                commits = commits + 1u64
+            }
+            pending_id.clear()
+            pending_img.clear()
+            active = false
+        } else if kind == WK_ABORT {
+            pending_id.clear()
+            pending_img.clear()
+            active = false
+        }
+    }
+    ReplayStats { commits: commits, page_images: images, records: scan.records.len(), torn_bytes: scan.torn_bytes }
+}
+
+test "crc32 known vector" {
+    let v: Vec<u8> = std.bytes.of_str("123456789")
+    assert crc32(v.view_of()) == 0xCBF43926u32
+}
+
+test "wal encode scan round trip and torn tail" {
+    let payload: Vec<u8> = Vec.new<u8>()
+    payload.push_u32_le(7u32)
+    payload.push_byte(0xAAu8)
+    let rec: Vec<u8> = wal_encode_record(5u64, WK_PAGE_IMAGE, payload.view_of())
+    let scan: WalScan = wal_scan(rec.view_of())
+    assert scan.records.len() == 1u64
+    assert scan.records[0].lsn == 5u64
+    assert scan.records[0].kind == WK_PAGE_IMAGE
+    assert scan.records[0].payload == payload
+    assert scan.torn_bytes == 0u64
+    // append a torn tail (only 5 bytes of the next header)
+    let log: Vec<u8> = Vec.with_capacity<u8>(rec.len() + 5u64)
+    log.push_bytes(rec.view_of())
+    for i in 0..5u64 { log.push_byte(0x11u8) }
+    let scan2: WalScan = wal_scan(log.view_of())
+    assert scan2.records.len() == 1u64
+    assert scan2.torn_bytes == 5u64
+}
+
+test "wal bad crc rejected" {
+    let payload: Vec<u8> = Vec.new<u8>()
+    payload.push_u32_le(3u32)
+    let rec: Vec<u8> = wal_encode_record(9u64, WK_BEGIN, payload.view_of())
+    rec[10u64] = rec[10u64] ^ 0xFFu8
+    let scan: WalScan = wal_scan(rec.view_of())
+    assert scan.records.len() == 0u64
+    assert scan.torn_bytes > 0u64
+}

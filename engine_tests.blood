@@ -1,0 +1,186 @@
+namespace blood_db
+
+priv fn key_u64(v: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    k.push_u64_be(v)
+    k
+}
+
+priv fn val_u64(v: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    k.push_u64_le(v)
+    k
+}
+
+priv fn xorshift(x: u64) -> u64 {
+    let y: u64 = x
+    y = y ^ (y << 13u64)
+    y = y ^ (y >> 7u64)
+    y = y ^ (y << 17u64)
+    y
+}
+
+test "btree split growth: 5000 shuffled keys, all gets, ordered scan, delete half" {
+    let p: Pager = Pager.new()
+    let root_box: Vec<u32> = [0u32]
+    let n: u64 = 5000u64
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    let st: u64 = 0x9E3779B97F4A7C15u64
+    for i in 0..n {
+        st = xorshift(st)
+        let j: u64 = (st % n)
+        let tmp: u64 = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+    }
+    let root: u32 = 0u32
+    for i in 0..n {
+        let k: Vec<u8> = key_u64(order[i])
+        let v: Vec<u8> = val_u64(order[i] + 1000u64)
+        let res: PutResult = btree_put(mut p, root, k.view_of(), v.view_of()) catch { e => { assert false; PutResult { root: root, inserted: false } } }
+        root = res.root
+        assert res.inserted
+    }
+    assert btree_count(p, root) == n
+    for i in 0..n {
+        let k: Vec<u8> = key_u64(i)
+        let got: Option<Vec<u8>> = btree_get(p, root, k.view_of())
+        let .Some(v) = got else { assert false; continue }
+        assert v == val_u64(i + 1000u64)
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    let all: Vec<KV> = btree_scan(p, root, empty.view_of(), true, empty.view_of(), true, false, 0u64)
+    assert all.len() == n
+    for i in 0..n {
+        let want: Vec<u8> = key_u64(i)
+        assert all[i].key == want
+    }
+    // delete every even key
+    for i in 0..n {
+        if i % 2u64 == 0u64 {
+            let k: Vec<u8> = key_u64(i)
+            assert btree_delete(mut p, root, k.view_of())
+        }
+    }
+    assert btree_count(p, root) == n / 2u64
+    for i in 0..n {
+        let k: Vec<u8> = key_u64(i)
+        let got: Option<Vec<u8>> = btree_get(p, root, k.view_of())
+        if i % 2u64 == 0u64 { assert got == .None } else { assert got is .Some(_) }
+    }
+    let half: Vec<KV> = btree_scan(p, root, key_u64(1u64).view_of(), true, key_u64(11u64).view_of(), true, true, 0u64)
+    assert half.len() == 6u64
+    let _ = root_box
+}
+
+test "btree scan bounds and limit" {
+    let p: Pager = Pager.new()
+    let root: u32 = 0u32
+    for i in 0..100u64 {
+        let k: Vec<u8> = key_u64(i)
+        let v: Vec<u8> = val_u64(i)
+        let res: PutResult = btree_put(mut p, root, k.view_of(), v.view_of()) catch { e => PutResult { root: root, inserted: false } }
+        root = res.root
+    }
+    let a: Vec<KV> = btree_scan(p, root, key_u64(10u64).view_of(), false, key_u64(20u64).view_of(), false, true, 0u64)
+    assert a.len() == 9u64
+    assert a[0].key == key_u64(11u64)
+    let empty2: Vec<u8> = Vec.new<u8>()
+    let b: Vec<KV> = btree_scan(p, root, key_u64(0u64).view_of(), true, empty2.view_of(), true, false, 5u64)
+    assert b.len() == 5u64
+    let c: Vec<KV> = btree_scan(p, root, key_u64(95u64).view_of(), true, key_u64(200u64).view_of(), true, true, 0u64)
+    assert c.len() == 5u64
+}
+
+priv fn sample_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id".clone(), ty: TY_INT, pk: true })
+    cols.push(Column { name: "name".clone(), ty: TY_TEXT, pk: false })
+    cols
+}
+
+test "db: txn commit, abort, snapshot isolation, conflict" {
+    let db: Db = Db.new()
+    let cols: Vec<Column> = sample_cols()
+    db_create_table(mut db, "t", cols.view_of())?
+    let k1: Vec<u8> = encode_i64_key(1i64)
+    let v1: Vec<u8> = std.bytes.of_str("one")
+    let tx: u64 = db_begin(mut db)
+    db_txn_put(mut db, tx, "t", k1.view_of(), v1.view_of())?
+    assert db_txn_get(db, tx, "t", k1.view_of())? == .Some(v1.clone())
+    let _seq: u64 = db_commit(mut db, tx)?
+    assert db_latest_get(db, "t", k1.view_of()) == .Some(v1.clone())
+    // abort discards
+    let tx_ab: u64 = db_begin(mut db)
+    let k2: Vec<u8> = encode_i64_key(2i64)
+    db_txn_put(mut db, tx_ab, "t", k2.view_of(), v1.view_of())?
+    db_abort(mut db, tx_ab)
+    assert db_latest_get(db, "t", k2.view_of()) == .None
+    // snapshot reader does not see later commit
+    let tx_r: u64 = db_begin(mut db)
+    let tx_w: u64 = db_begin(mut db)
+    let v2: Vec<u8> = std.bytes.of_str("two")
+    db_txn_put(mut db, tx_w, "t", k1.view_of(), v2.view_of())?
+    let _ = db_commit(mut db, tx_w)?
+    assert db_txn_get(db, tx_r, "t", k1.view_of())? == .Some(v1.clone())
+    db_abort(mut db, tx_r)
+    // write-write conflict between two snapshots
+    let ta: u64 = db_begin(mut db)
+    let tb: u64 = db_begin(mut db)
+    let v3: Vec<u8> = std.bytes.of_str("three")
+    db_txn_put(mut db, ta, "t", k1.view_of(), v3.view_of())?
+    let _ = db_commit(mut db, ta)?
+    db_txn_put(mut db, tb, "t", k1.view_of(), v3.view_of())?
+    let code: str = try {
+        let _ = db_commit(mut db, tb)?
+        "none"
+    } catch {
+        DbError { code, msg } => std.text.Builder.from_str(code.clone()).finish()
+    }
+    assert std.text.cmp(code, "conflict") == .Equal
+}
+
+test "db: reopen from snapshot and WAL, torn tail, uncommitted txn ignored" {
+    let db: Db = Db.new()
+    let cols: Vec<Column> = sample_cols()
+    db_create_table(mut db, "t", cols.view_of())?
+    let k1: Vec<u8> = encode_i64_key(7i64)
+    let v1: Vec<u8> = std.bytes.of_str("seven")
+    let tx: u64 = db_begin(mut db)
+    db_txn_put(mut db, tx, "t", k1.view_of(), v1.view_of())?
+    let _ = db_commit(mut db, tx)?
+    let snap: Vec<u8> = db_snapshot(mut db)
+    let wal: Vec<u8> = db.wal.clone()
+    // replay the whole WAL from an empty snapshot reproduces the table and row
+    let empty: Vec<u8> = Vec.new<u8>()
+    let db2: Db = db_open(empty.view_of(), wal.view_of())?
+    assert db2.tables.len() == 1u64
+    assert db_latest_get(db2, "t", k1.view_of()) == .Some(v1.clone())
+    // snapshot without WAL also has the row
+    let db3: Db = db_open(snap.view_of(), empty.view_of())?
+    assert db_latest_get(db3, "t", k1.view_of()) == .Some(v1.clone())
+    // torn tail in WAL is ignored
+    let wal_torn: Vec<u8> = wal.clone()
+    for i in 0..7u64 { wal_torn.push_byte(0xAAu8) }
+    let db4: Db = db_open(snap.view_of(), wal_torn.view_of())?
+    assert db_latest_get(db4, "t", k1.view_of()) == .Some(v1.clone())
+    // build snapshot after DDL only, then add a txn WAL whose Commit record is chopped off:
+    // page images without Commit must not be replayed.
+    let db5: Db = Db.new()
+    db_create_table(mut db5, "t", cols.view_of())?
+    let snap_ddl: Vec<u8> = db_snapshot(mut db5)
+    let tx5: u64 = db_begin(mut db5)
+    let k2: Vec<u8> = encode_i64_key(9i64)
+    db_txn_put(mut db5, tx5, "t", k2.view_of(), v1.view_of())?
+    let _ = db_commit(mut db5, tx5)?
+    // drop the final Commit record (empty payload: 8 byte header + 9 byte body = 17 bytes)
+    let wal_no_commit: Vec<u8> = db5.wal.clone()
+    while wal_no_commit.len() > db5.wal.len() - 17u64 {
+        let _ = try { wal_no_commit.pop()? } catch { std.NotFound { .. } => 0u8 }
+    }
+    let db6: Db = db_open(snap_ddl.view_of(), wal_no_commit.view_of())?
+    assert db_latest_get(db6, "t", k2.view_of()) == .None
+}

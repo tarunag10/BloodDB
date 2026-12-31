@@ -1,5 +1,4 @@
 app
-package.lock
 .blood/
 evals/eval_app
 desktop/desktop-app

@@ -39,7 +39,7 @@ pub fn json_escape(s: str) -> str {
 
 pub fn value_text(v: Value) -> str {
     match v {
-        .Null => "NULL".clone(),
+        .Null => "NULL",
         .Int { v } => {
             let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
             b.push_i64(v)

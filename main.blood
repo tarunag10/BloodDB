@@ -88,7 +88,7 @@ priv fn shell_run(mut db: Db, dir: str) -> u8 needs { std.sys.Host } {
         _ => return 1u8
     }
     let text: str = std.bytes.to_str(raw.view_of()) ?? ""
-    let cur: str = "".clone()
+    let cur: str = ""
     let quit: bool = false
     let dirty: bool = false
     let code: u8 = 0u8
@@ -119,7 +119,7 @@ priv fn shell_run(mut db: Db, dir: str) -> u8 needs { std.sys.Host } {
                 std.sys.Stdio.eprintln("blooddb: ${out.msg}")
                 code = 1u8
             }
-            cur = "".clone()
+            cur = ""
         }
     }
     if cur.trim().len() > 0u64 {

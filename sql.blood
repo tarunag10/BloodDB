@@ -167,7 +167,7 @@ pub fn sql_tokenize(sql: str) -> Vec<Token> fails { DbError } {
             toks.push(Token { kind: TK_SYM, text: sym, pos: start })
         }
     }
-    toks.push(Token { kind: TK_EOF, text: "".clone(), pos: n })
+    toks.push(Token { kind: TK_EOF, text: "", pos: n })
     toks
 }
 
@@ -188,7 +188,7 @@ priv fn ci_eq(a: str, b_lower: str) -> bool {
 
 priv fn tok(ps: Parser) -> Token {
     if ps.pos >= ps.toks.len() {
-        return Token { kind: TK_EOF, text: "".clone(), pos: 0u64 }
+        return Token { kind: TK_EOF, text: "", pos: 0u64 }
     }
     let t: Token = ps.toks[ps.pos]
     Token { kind: t.kind, text: t.text.clone(), pos: t.pos }
@@ -409,7 +409,7 @@ priv fn parse_select(mut ps: Parser) -> Stmt fails { DbError } {
     let items: Vec<SelItem> = Vec.new<SelItem>()
     if is_sym(ps, "*") {
         bump(mut ps)
-        items.push(SelItem { name: "*".clone(), star: true, count_star: false })
+        items.push(SelItem { name: "*", star: true, count_star: false })
     } else {
         loop {
             if is_kw(ps, "count") {
@@ -417,7 +417,7 @@ priv fn parse_select(mut ps: Parser) -> Stmt fails { DbError } {
                 expect_sym(mut ps, "(")?
                 expect_sym(mut ps, "*")?
                 expect_sym(mut ps, ")")?
-                items.push(SelItem { name: "count".clone(), star: false, count_star: true })
+                items.push(SelItem { name: "count", star: false, count_star: true })
             } else {
                 let c: str = parse_name(mut ps)?
                 items.push(SelItem { name: c, star: false, count_star: false })
@@ -433,7 +433,7 @@ priv fn parse_select(mut ps: Parser) -> Stmt fails { DbError } {
     let table: str = parse_name(mut ps)?
     let where: Vec<Pred> = parse_where(mut ps)?
     let order_set: bool = false
-    let order_col: str = "".clone()
+    let order_col: str = ""
     let order_desc: bool = false
     if is_kw(ps, "order") {
         bump(mut ps)
@@ -584,12 +584,12 @@ pub struct ExecResult {
 }
 
 priv fn result_rows(columns: Vec<str>, rows: Vec<Vec<Value>>) -> ExecResult {
-    ExecResult { kind: "rows".clone(), columns: columns.clone(), rows: rows.clone(), affected: 0u64, message: "".clone() }
+    ExecResult { kind: "rows", columns: columns.clone(), rows: rows.clone(), affected: 0u64, message: "" }
 }
 
 priv fn result_ok(affected: u64, message: str) -> ExecResult {
     ExecResult {
-        kind: "ok".clone(),
+        kind: "ok",
         columns: Vec.new<str>(),
         rows: Vec.new<Vec<Value>>(),
         affected: affected,
@@ -599,7 +599,7 @@ priv fn result_ok(affected: u64, message: str) -> ExecResult {
 
 priv fn result_explain(text: str) -> ExecResult {
     ExecResult {
-        kind: "explain".clone(),
+        kind: "explain",
         columns: Vec.new<str>(),
         rows: Vec.new<Vec<Value>>(),
         affected: 0u64,
@@ -716,7 +716,7 @@ pub fn build_plan(db: Db, ti: u64, preds: [Pred], order_set: bool, order_col: st
             }
         }
     }
-    let text: str = "".clone()
+    let text: str = ""
     if explain {
         text = plan_text(table, kind, preds.len(), order_set, order_col, order_desc, point_key.view_of(), has_low, low.view_of(), high.view_of(), has_high)
     }
@@ -1063,7 +1063,7 @@ priv fn exec_select(mut db: Db, table_name: str, items: Vec<SelItem>, where: Vec
         r.push(.Int { v: hits.len().to_i64() })
         rows.push(r)
         let cols: Vec<str> = Vec.new<str>()
-        cols.push("count".clone())
+        cols.push("count")
         return result_rows(cols, rows)
     }
     if order_set {
@@ -1180,7 +1180,7 @@ pub struct SqlOutcome {
 pub fn sql_try(mut db: Db, sql: str) -> SqlOutcome {
     try {
         let r: ExecResult = sql_exec(mut db, sql)?
-        SqlOutcome { ok: true, code: "".clone(), msg: "".clone(), result: r }
+        SqlOutcome { ok: true, code: "", msg: "", result: r }
     } catch {
         DbError { code, msg } => SqlOutcome {
             ok: false,

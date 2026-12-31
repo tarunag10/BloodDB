@@ -143,7 +143,7 @@ priv fn make_mem_state() -> std.sync.Shared<std.sync.Mutex<SrvState>> {
     std.sync.Shared.new_mutex<SrvState>(SrvState {
         db: Db.new(),
         start_ns: std.perf.now_ns(),
-        data_dir: "".clone(),
+        data_dir: "",
         persist: false,
     })
 }

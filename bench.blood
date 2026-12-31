@@ -2,8 +2,8 @@ namespace blood_db
 
 priv fn bench_cols() -> Vec<Column> {
     let cols: Vec<Column> = Vec.new<Column>()
-    cols.push(Column { name: "id".clone(), ty: TY_INT, pk: true })
-    cols.push(Column { name: "v".clone(), ty: TY_INT, pk: false })
+    cols.push(Column { name: "id", ty: TY_INT, pk: true })
+    cols.push(Column { name: "v", ty: TY_INT, pk: false })
     cols
 }
 

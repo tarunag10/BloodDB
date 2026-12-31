@@ -97,8 +97,8 @@ test "btree scan bounds and limit" {
 
 priv fn sample_cols() -> Vec<Column> {
     let cols: Vec<Column> = Vec.new<Column>()
-    cols.push(Column { name: "id".clone(), ty: TY_INT, pk: true })
-    cols.push(Column { name: "name".clone(), ty: TY_TEXT, pk: false })
+    cols.push(Column { name: "id", ty: TY_INT, pk: true })
+    cols.push(Column { name: "name", ty: TY_TEXT, pk: false })
     cols
 }
 

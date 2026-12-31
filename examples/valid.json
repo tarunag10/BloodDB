@@ -1,0 +1,17 @@
+{
+  "value": "blue",
+  "items": [
+    {
+      "id": "r1",
+      "value": "blue"
+    },
+    {
+      "id": "r2",
+      "value": "red"
+    },
+    {
+      "id": "r3",
+      "value": "blue"
+    }
+  ]
+}

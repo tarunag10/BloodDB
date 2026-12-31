@@ -1,0 +1,167 @@
+namespace blood_db
+
+/// Inline dark-theme SQL console served at GET /. No CDN, no build step.
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodDB SQL Console</title>
+<style>
+  :root { --bg:#0b0d10; --panel:#14171c; --line:#262b34; --text:#e6e9ef; --muted:#8b93a3; --accent:#5eead4; --danger:#f87171; --btn:#1f2937; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .wrap { display:grid; grid-template-columns:240px 1fr; min-height:100vh; }
+  aside { background:var(--panel); border-right:1px solid var(--line); padding:16px; overflow:auto; }
+  h1 { font-size:17px; margin:0 0 2px; color:var(--accent); letter-spacing:.3px; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.12em; color:var(--muted); margin:20px 0 8px; }
+  .sub { color:var(--muted); font-size:11px; margin:0 0 8px; }
+  .tables { list-style:none; padding:0; margin:0; }
+  .tables li { padding:7px 8px; border:1px solid transparent; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; gap:8px; }
+  .tables li:hover { background:#1b2028; border-color:var(--line); }
+  .tables .nm { color:var(--text); }
+  .tables .ct { color:var(--muted); font-size:12px; }
+  .examples { display:flex; flex-direction:column; gap:6px; }
+  .examples button { text-align:left; font:12px/1.4 inherit; background:var(--btn); border:1px solid var(--line); color:var(--text); padding:6px 8px; border-radius:6px; cursor:pointer; }
+  .examples button:hover { border-color:var(--accent); }
+  main { padding:18px 20px; min-width:0; }
+  .bar { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+  .bar .grow { flex:1; }
+  textarea { width:100%; min-height:140px; resize:vertical; background:#0e1116; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:12px; font:14px/1.5 inherit; outline:none; }
+  textarea:focus { border-color:var(--accent); }
+  button.run { background:var(--accent); color:#052e2b; border:none; font-weight:700; padding:9px 16px; border-radius:8px; cursor:pointer; font:inherit; }
+  button.run:hover { filter:brightness(1.06); }
+  button.ghost { background:var(--btn); color:var(--text); border:1px solid var(--line); padding:8px 12px; border-radius:8px; cursor:pointer; font:inherit; }
+  .status { color:var(--muted); font-size:12px; margin:10px 0; min-height:18px; }
+  .status.err { color:var(--danger); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:auto; max-height:60vh; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:pre-wrap; vertical-align:top; }
+  th { position:sticky; top:0; background:#191d24; color:var(--accent); font-weight:600; }
+  tr:hover td { background:#181c23; }
+  td.null { color:var(--muted); font-style:italic; }
+  .msg { padding:14px; color:var(--muted); }
+  .fn { color:var(--accent); }
+  @media (max-width:720px) { .wrap { grid-template-columns:1fr; } aside { border-right:0; border-bottom:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <aside>
+    <h1>BloodDB</h1>
+    <p class="sub">B+tree &middot; WAL &middot; snapshot txns</p>
+    <h2>Tables</h2>
+    <ul class="tables" id="tables"><li class="sub">loading&hellip;</li></ul>
+    <h2>Examples</h2>
+    <div class="examples">
+      <button onclick="ex('create')">CREATE TABLE</button>
+      <button onclick="ex('insert')">INSERT rows</button>
+      <button onclick="ex('select')">SELECT + WHERE</button>
+      <button onclick="ex('order')">ORDER BY + LIMIT</button>
+      <button onclick="ex('update')">UPDATE</button>
+      <button onclick="ex('delete')">DELETE</button>
+      <button onclick="ex('explain')">EXPLAIN plan</button>
+    </div>
+  </aside>
+  <main>
+    <div class="bar">
+      <strong style="color:var(--muted);font-weight:500">SQL</strong>
+      <span class="grow"></span>
+      <button class="ghost" onclick="refresh()">Refresh tables</button>
+      <button class="run" onclick="runSql()">Run &#9654;</button>
+    </div>
+    <textarea id="sql" spellcheck="false">SELECT * FROM items LIMIT 20;</textarea>
+    <div class="status" id="status">Ctrl+Enter runs the statement &middot; statements end with ;</div>
+    <div class="card" id="out"><div class="msg">No results yet.</div></div>
+  </main>
+</div>
+<script>
+const sqlEl = document.getElementById('sql');
+const outEl = document.getElementById('out');
+const statusEl = document.getElementById('status');
+const tablesEl = document.getElementById('tables');
+const EXAMPLES = {
+  create: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);",
+  insert: "INSERT INTO items VALUES (1, 'bolt', 40), (2, 'nut', 120), (3, 'washer', 300);",
+  select: "SELECT id, name, qty FROM items WHERE qty > 50;",
+  order: "SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2;",
+  update: "UPDATE items SET qty = 55 WHERE id = 1;",
+  delete: "DELETE FROM items WHERE id = 3;",
+  explain: "EXPLAIN SELECT * FROM items WHERE id = 2;"
+};
+function ex(k) { sqlEl.value = EXAMPLES[k] || ''; sqlEl.focus(); }
+function setStatus(t, err) { statusEl.textContent = t; statusEl.className = err ? 'status err' : 'status'; }
+function cellText(v) { return v === null ? 'NULL' : String(v); }
+function renderResult(r) {
+  outEl.innerHTML = '';
+  if (!r.ok) {
+    const d = document.createElement('div'); d.className = 'msg'; d.style.color = 'var(--danger)';
+    d.textContent = (r.code ? '[' + r.code + '] ' : '') + r.error; outEl.appendChild(d); return;
+  }
+  if (r.kind === 'explain') {
+    const d = document.createElement('div'); d.className = 'msg'; d.textContent = r.message; outEl.appendChild(d); return;
+  }
+  if (r.kind === 'ok' || !r.columns || r.columns.length === 0) {
+    const d = document.createElement('div'); d.className = 'msg';
+    d.textContent = r.message + ' (affected ' + r.affected + ')'; outEl.appendChild(d); return;
+  }
+  const tbl = document.createElement('table');
+  const thead = document.createElement('thead'); const htr = document.createElement('tr');
+  for (const c of r.columns) { const th = document.createElement('th'); th.textContent = c; htr.appendChild(th); }
+  thead.appendChild(htr); tbl.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  for (const row of r.rows) {
+    const tr = document.createElement('tr');
+    for (const v of row) {
+      const td = document.createElement('td');
+      td.textContent = cellText(v);
+      if (v === null) td.className = 'null';
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  tbl.appendChild(tbody); outEl.appendChild(tbl);
+}
+async function runSql() {
+  const sql = sqlEl.value;
+  if (!sql.trim()) return;
+  setStatus('running\u2026', false);
+  const t0 = performance.now();
+  try {
+    const res = await fetch('/api/exec', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ sql }) });
+    const r = await res.json();
+    renderResult(r);
+    const ms = (r.ms !== undefined) ? r.ms : Math.round(performance.now() - t0);
+    if (r.ok) {
+      setStatus('ok \u00b7 ' + (r.row_count !== undefined ? r.row_count : 0) + ' rows \u00b7 ' + ms + ' ms', false);
+      refresh();
+    } else {
+      setStatus('error \u00b7 ' + ms + ' ms', true);
+    }
+  } catch (e) { setStatus('request failed: ' + e, true); }
+}
+async function refresh() {
+  try {
+    const res = await fetch('/api/tables');
+    const data = await res.json();
+    tablesEl.innerHTML = '';
+    if (!data.length) { const li = document.createElement('li'); li.className='sub'; li.textContent = 'no tables yet'; tablesEl.appendChild(li); return; }
+    for (const t of data) {
+      const li = document.createElement('li');
+      const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = t.name;
+      const ct = document.createElement('span'); ct.className = 'ct'; ct.textContent = t.rows;
+      li.appendChild(nm); li.appendChild(ct);
+      li.title = t.columns.join(', ');
+      li.onclick = () => { sqlEl.value = 'SELECT * FROM ' + t.name + ' LIMIT 50;'; runSql(); };
+      tablesEl.appendChild(li);
+    }
+  } catch (e) { tablesEl.innerHTML = '<li class="sub">failed to load</li>'; }
+}
+sqlEl.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runSql(); }
+});
+refresh();
+</script>
+</body>
+</html>
+"###

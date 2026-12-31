@@ -1,0 +1,1192 @@
+namespace blood_db
+
+// ---------------------------------------------------------------------------
+// SQL subset: CREATE TABLE, INSERT, SELECT, UPDATE, DELETE, EXPLAIN.
+// Hand-written lexer and recursive-descent parser; no dependencies.
+// ---------------------------------------------------------------------------
+
+const TK_IDENT: u8 = 1u8
+const TK_NUM: u8 = 2u8
+const TK_STR: u8 = 3u8
+const TK_SYM: u8 = 4u8
+const TK_EOF: u8 = 5u8
+
+pub const OP_EQ: u8 = 1u8
+pub const OP_LT: u8 = 2u8
+pub const OP_LE: u8 = 3u8
+pub const OP_GT: u8 = 4u8
+pub const OP_GE: u8 = 5u8
+pub const OP_NE: u8 = 6u8
+
+struct Token {
+    kind: u8,
+    text: str,
+    pos: u64,
+}
+
+pub enum Lit {
+    Null,
+    Int { v: i64 },
+    Text { v: str },
+}
+
+pub struct SelItem {
+    pub name: str,
+    pub star: bool,
+    pub count_star: bool,
+}
+
+pub struct Pred {
+    pub col: str,
+    pub op: u8,
+    pub lit: Lit,
+}
+
+pub struct Assign {
+    pub col: str,
+    pub lit: Lit,
+}
+
+pub struct OrderSpec {
+    pub col: str,
+    pub desc: bool,
+}
+
+pub enum Stmt {
+    Create { table: str, cols: Vec<Column> },
+    Insert { table: str, cols: Vec<str>, rows: Vec<Vec<Lit>> },
+    Select {
+        table: str,
+        items: Vec<SelItem>,
+        where: Vec<Pred>,
+        order_set: bool,
+        order_col: str,
+        order_desc: bool,
+        limit_set: bool,
+        limit: u64,
+    },
+    Update { table: str, sets: Vec<Assign>, where: Vec<Pred> },
+    Delete { table: str, where: Vec<Pred> },
+}
+
+pub struct ParsedStmt {
+    pub explain: bool,
+    pub stmt: Stmt,
+}
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+pub fn sql_tokenize(sql: str) -> Vec<Token> fails { DbError } {
+    let toks: Vec<Token> = Vec.new<Token>()
+    let n: u64 = sql.len
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let c: u8 = sql.byte(i)
+        if is_ws(c) {
+            i = i + 1u64
+        } else if is_alpha(c) {
+            let start: u64 = i
+            i = i + 1u64
+            while i < n {
+                let d: u8 = sql.byte(i)
+                if is_alpha(d) || is_digit(d) { i = i + 1u64 } else { break }
+            }
+            toks.push(Token { kind: TK_IDENT, text: sql[start..i].clone(), pos: start })
+        } else if is_digit(c) {
+            let start: u64 = i
+            i = i + 1u64
+            while i < n {
+                let d: u8 = sql.byte(i)
+                if is_digit(d) { i = i + 1u64 } else { break }
+            }
+            toks.push(Token { kind: TK_NUM, text: sql[start..i].clone(), pos: start })
+        } else if c == 39u8 {
+            // single-quoted string, '' escapes a quote
+            let start: u64 = i
+            i = i + 1u64
+            let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+            loop {
+                if i >= n {
+                    return fail db_error("syntax", "unterminated string literal")
+                }
+                let d: u8 = sql.byte(i)
+                if d == 39u8 {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == 39u8 {
+                        b.push_str("'")
+                        i = i + 2u64
+                    } else {
+                        i = i + 1u64
+                        break
+                    }
+                } else {
+                    // copy one UTF-8 byte as a 1-char slice
+                    b.push_str(sql[i..i + 1u64])
+                    i = i + 1u64
+                }
+            }
+            toks.push(Token { kind: TK_STR, text: b.finish(), pos: start })
+        } else if c == 45u8 && i + 1u64 < n && sql.byte(i + 1u64) == 45u8 {
+            // -- line comment
+            i = i + 2u64
+            while i < n && sql.byte(i) != 10u8 { i = i + 1u64 }
+        } else {
+            let start: u64 = i
+            // two-character operators
+            let sym: str = sql[i..i + 1u64].clone()
+            if i + 1u64 < n {
+                let d: u8 = sql.byte(i + 1u64)
+                if (c == 60u8 && (d == 61u8 || d == 62u8)) || (c == 62u8 && d == 61u8) || (c == 33u8 && d == 61u8) {
+                    sym = sql[i..i + 2u64].clone()
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            } else {
+                i = i + 1u64
+            }
+            toks.push(Token { kind: TK_SYM, text: sym, pos: start })
+        }
+    }
+    toks.push(Token { kind: TK_EOF, text: "".clone(), pos: n })
+    toks
+}
+
+// ---------------------------------------------------------------------------
+// Parser helpers
+// ---------------------------------------------------------------------------
+
+priv fn ci_eq(a: str, b_lower: str) -> bool {
+    if a.len != b_lower.len { return false }
+    for i in 0..a.len {
+        let x: u8 = a.byte(i)
+        let y: u8 = b_lower.byte(i)
+        let xl: u8 = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        if xl != y { return false }
+    }
+    true
+}
+
+priv fn tok(ps: Parser) -> Token {
+    if ps.pos >= ps.toks.len() {
+        return Token { kind: TK_EOF, text: "".clone(), pos: 0u64 }
+    }
+    let t: Token = ps.toks[ps.pos]
+    Token { kind: t.kind, text: t.text.clone(), pos: t.pos }
+}
+
+priv fn bump(mut ps: Parser) {
+    if ps.pos < ps.toks.len() { ps.pos = ps.pos + 1u64 }
+}
+
+priv fn expect_kw(mut ps: Parser, kw: str) -> () fails { DbError } {
+    let t: Token = tok(ps)
+    if t.kind == TK_IDENT && ci_eq(t.text, kw) {
+        bump(mut ps)
+        return
+    }
+    let msg: str = "expected keyword ${kw}"
+    fail db_error("syntax", msg)
+}
+
+priv fn expect_sym(mut ps: Parser, sym: str) -> () fails { DbError } {
+    let t: Token = tok(ps)
+    if t.kind == TK_SYM && std.text.cmp(t.text, sym) == .Equal {
+        bump(mut ps)
+        return
+    }
+    let msg: str = "expected '${sym}'"
+    fail db_error("syntax", msg)
+}
+
+priv fn is_kw(ps: Parser, kw: str) -> bool {
+    let t: Token = tok(ps)
+    t.kind == TK_IDENT && ci_eq(t.text, kw)
+}
+
+priv fn is_sym(ps: Parser, sym: str) -> bool {
+    let t: Token = tok(ps)
+    t.kind == TK_SYM && std.text.cmp(t.text, sym) == .Equal
+}
+
+priv fn parse_name(mut ps: Parser) -> str fails { DbError } {
+    let t: Token = tok(ps)
+    if t.kind != TK_IDENT {
+        return fail db_error("syntax", "expected identifier")
+    }
+    bump(mut ps)
+    t.text.clone()
+}
+
+priv fn parse_ident(mut ps: Parser) -> str fails { DbError } {
+    parse_name(mut ps)?
+}
+
+priv fn parse_int_text(mut ps: Parser, neg: bool) -> i64 fails { DbError } {
+    let t: Token = tok(ps)
+    if t.kind != TK_NUM {
+        return fail db_error("syntax", "expected integer")
+    }
+    bump(mut ps)
+    let v: i64 = std.num.parse_i64(t.text) catch {
+        _ => return fail db_error("syntax", "integer out of range")
+    }
+    if neg { return 0i64 - v }
+    v
+}
+
+priv fn parse_lit(mut ps: Parser) -> Lit fails { DbError } {
+    let t: Token = tok(ps)
+    if t.kind == TK_NUM {
+        let v: i64 = parse_int_text(mut ps, false)?
+        return .Int { v: v }
+    }
+    if t.kind == TK_SYM && std.text.cmp(t.text, "-") == .Equal {
+        bump(mut ps)
+        let v: i64 = parse_int_text(mut ps, true)?
+        return .Int { v: v }
+    }
+    if t.kind == TK_STR {
+        bump(mut ps)
+        return .Text { v: t.text.clone() }
+    }
+    if is_kw(ps, "null") {
+        bump(mut ps)
+        return .Null
+    }
+    fail db_error("syntax", "expected literal value")
+}
+
+priv fn parse_cmp_op(ps: Parser) -> u8 {
+    let t: Token = tok(ps)
+    if t.kind != TK_SYM { return 0u8 }
+    if std.text.cmp(t.text, "=") == .Equal { return OP_EQ }
+    if std.text.cmp(t.text, "<") == .Equal { return OP_LT }
+    if std.text.cmp(t.text, "<=") == .Equal { return OP_LE }
+    if std.text.cmp(t.text, ">") == .Equal { return OP_GT }
+    if std.text.cmp(t.text, ">=") == .Equal { return OP_GE }
+    if std.text.cmp(t.text, "!=") == .Equal { return OP_NE }
+    if std.text.cmp(t.text, "<>") == .Equal { return OP_NE }
+    0u8
+}
+
+/// Parses `col op lit (AND col op lit)*`; stops at ORDER/LIMIT/semicolon/EOF.
+priv fn parse_where(mut ps: Parser) -> Vec<Pred> fails { DbError } {
+    let preds: Vec<Pred> = Vec.new<Pred>()
+    if !is_kw(ps, "where") { return preds }
+    bump(mut ps)
+    loop {
+        let col: str = parse_name(mut ps)?
+        let op: u8 = parse_cmp_op(ps)
+        if op == 0u8 {
+            return fail db_error("syntax", "expected comparison operator")
+        }
+        bump(mut ps)
+        let lit: Lit = parse_lit(mut ps)?
+        preds.push(Pred { col: col, op: op, lit: lit })
+        if is_kw(ps, "and") {
+            bump(mut ps)
+        } else {
+            break
+        }
+    }
+    preds
+}
+
+priv fn parse_collist(mut ps: Parser) -> Vec<str> fails { DbError } {
+    let out: Vec<str> = Vec.new<str>()
+    expect_sym(mut ps, "(")?
+    loop {
+        let c: str = parse_name(mut ps)?
+        out.push(c)
+        if is_sym(ps, ",") {
+            bump(mut ps)
+        } else {
+            break
+        }
+    }
+    expect_sym(mut ps, ")")?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Statement parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_create(mut ps: Parser) -> Stmt fails { DbError } {
+    expect_kw(mut ps, "create")?
+    expect_kw(mut ps, "table")?
+    let table: str = parse_name(mut ps)?
+    expect_sym(mut ps, "(")?
+    let cols: Vec<Column> = Vec.new<Column>()
+    loop {
+        let cname: str = parse_name(mut ps)?
+        let tytok: Token = tok(ps)
+        if tytok.kind != TK_IDENT {
+            return fail db_error("syntax", "expected column type")
+        }
+        bump(mut ps)
+        let ty: u8 = TY_INT
+        if ci_eq(tytok.text, "integer") || ci_eq(tytok.text, "int") || ci_eq(tytok.text, "bigint") {
+            ty = TY_INT
+        } else if ci_eq(tytok.text, "text") || ci_eq(tytok.text, "string") || ci_eq(tytok.text, "varchar") {
+            ty = TY_TEXT
+        } else {
+            return fail db_error("type", "unknown column type ${tytok.text}")
+        }
+        let pk: bool = false
+        if is_kw(ps, "primary") {
+            bump(mut ps)
+            expect_kw(mut ps, "key")?
+            pk = true
+        }
+        cols.push(Column { name: cname, ty: ty, pk: pk })
+        if is_sym(ps, ",") {
+            bump(mut ps)
+        } else {
+            break
+        }
+    }
+    expect_sym(mut ps, ")")?
+    Stmt.Create { table: table, cols: cols }
+}
+
+priv fn parse_insert(mut ps: Parser) -> Stmt fails { DbError } {
+    expect_kw(mut ps, "insert")?
+    expect_kw(mut ps, "into")?
+    let table: str = parse_name(mut ps)?
+    let cols: Vec<str> = Vec.new<str>()
+    if is_sym(ps, "(") {
+        let cl: Vec<str> = parse_collist(mut ps)?
+        for i in 0..cl.len() { cols.push(cl[i].clone()) }
+    }
+    expect_kw(mut ps, "values")?
+    let rows: Vec<Vec<Lit>> = Vec.new<Vec<Lit>>()
+    loop {
+        expect_sym(mut ps, "(")?
+        let row: Vec<Lit> = Vec.new<Lit>()
+        loop {
+            let lit: Lit = parse_lit(mut ps)?
+            row.push(lit)
+            if is_sym(ps, ",") {
+                bump(mut ps)
+            } else {
+                break
+            }
+        }
+        expect_sym(mut ps, ")")?
+        rows.push(row)
+        if is_sym(ps, ",") {
+            bump(mut ps)
+        } else {
+            break
+        }
+    }
+    Stmt.Insert { table: table, cols: cols, rows: rows }
+}
+
+priv fn parse_select(mut ps: Parser) -> Stmt fails { DbError } {
+    expect_kw(mut ps, "select")?
+    let items: Vec<SelItem> = Vec.new<SelItem>()
+    if is_sym(ps, "*") {
+        bump(mut ps)
+        items.push(SelItem { name: "*".clone(), star: true, count_star: false })
+    } else {
+        loop {
+            if is_kw(ps, "count") {
+                bump(mut ps)
+                expect_sym(mut ps, "(")?
+                expect_sym(mut ps, "*")?
+                expect_sym(mut ps, ")")?
+                items.push(SelItem { name: "count".clone(), star: false, count_star: true })
+            } else {
+                let c: str = parse_name(mut ps)?
+                items.push(SelItem { name: c, star: false, count_star: false })
+            }
+            if is_sym(ps, ",") {
+                bump(mut ps)
+            } else {
+                break
+            }
+        }
+    }
+    expect_kw(mut ps, "from")?
+    let table: str = parse_name(mut ps)?
+    let where: Vec<Pred> = parse_where(mut ps)?
+    let order_set: bool = false
+    let order_col: str = "".clone()
+    let order_desc: bool = false
+    if is_kw(ps, "order") {
+        bump(mut ps)
+        expect_kw(mut ps, "by")?
+        order_col = parse_name(mut ps)?
+        order_set = true
+        if is_kw(ps, "desc") {
+            bump(mut ps)
+            order_desc = true
+        } else if is_kw(ps, "asc") {
+            bump(mut ps)
+        }
+    }
+    let limit_set: bool = false
+    let limit: u64 = 0u64
+    if is_kw(ps, "limit") {
+        bump(mut ps)
+        let t: Token = tok(ps)
+        if t.kind != TK_NUM {
+            return fail db_error("syntax", "LIMIT expects a non-negative integer")
+        }
+        bump(mut ps)
+        limit = std.num.parse_u64(t.text) catch {
+            _ => return fail db_error("syntax", "LIMIT out of range")
+        }
+        limit_set = true
+    }
+    Stmt.Select {
+        table: table,
+        items: items,
+        where: where,
+        order_set: order_set,
+        order_col: order_col,
+        order_desc: order_desc,
+        limit_set: limit_set,
+        limit: limit,
+    }
+}
+
+priv fn parse_assign(mut ps: Parser) -> Vec<Assign> fails { DbError } {
+    let sets: Vec<Assign> = Vec.new<Assign>()
+    loop {
+        let col: str = parse_name(mut ps)?
+        expect_sym(mut ps, "=")?
+        let lit: Lit = parse_lit(mut ps)?
+        sets.push(Assign { col: col, lit: lit })
+        if is_sym(ps, ",") {
+            bump(mut ps)
+        } else {
+            break
+        }
+    }
+    sets
+}
+
+priv fn parse_update(mut ps: Parser) -> Stmt fails { DbError } {
+    expect_kw(mut ps, "update")?
+    let table: str = parse_name(mut ps)?
+    expect_kw(mut ps, "set")?
+    let sets: Vec<Assign> = parse_assign(mut ps)?
+    let where: Vec<Pred> = parse_where(mut ps)?
+    Stmt.Update { table: table, sets: sets, where: where }
+}
+
+priv fn parse_delete(mut ps: Parser) -> Stmt fails { DbError } {
+    expect_kw(mut ps, "delete")?
+    expect_kw(mut ps, "from")?
+    let table: str = parse_name(mut ps)?
+    let where: Vec<Pred> = parse_where(mut ps)?
+    Stmt.Delete { table: table, where: where }
+}
+
+priv fn parse_one(mut ps: Parser) -> Stmt fails { DbError } {
+    if is_kw(ps, "create") { return parse_create(mut ps)? }
+    if is_kw(ps, "insert") { return parse_insert(mut ps)? }
+    if is_kw(ps, "select") { return parse_select(mut ps)? }
+    if is_kw(ps, "update") { return parse_update(mut ps)? }
+    if is_kw(ps, "delete") { return parse_delete(mut ps)? }
+    fail db_error("syntax", "expected SQL statement")
+}
+
+pub fn parse_sql(sql: str) -> Vec<ParsedStmt> fails { DbError } {
+    let toks: Vec<Token> = sql_tokenize(sql)?
+    let ps: Parser = Parser { toks: toks, pos: 0u64 }
+    let out: Vec<ParsedStmt> = Vec.new<ParsedStmt>()
+    loop {
+        if tok(ps).kind == TK_EOF { break }
+        if is_sym(ps, ";") {
+            bump(mut ps)
+            continue
+        }
+        let explain: bool = false
+        if is_kw(ps, "explain") {
+            bump(mut ps)
+            explain = true
+        }
+        let stmt: Stmt = parse_one(mut ps)?
+        out.push(ParsedStmt { explain: explain, stmt: stmt })
+        if is_sym(ps, ";") {
+            bump(mut ps)
+        } else if tok(ps).kind != TK_EOF {
+            return fail db_error("syntax", "expected ';' between statements")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Planner
+// ---------------------------------------------------------------------------
+
+pub const PLAN_FULL: u8 = 0u8
+pub const PLAN_POINT: u8 = 1u8
+pub const PLAN_RANGE: u8 = 2u8
+pub const PLAN_ORDER: u8 = 3u8
+
+pub struct Plan {
+    pub kind: u8,
+    pub table: str,
+    pub point_key: Vec<u8>,
+    pub low: Vec<u8>,
+    pub low_incl: bool,
+    pub high: Vec<u8>,
+    pub high_incl: bool,
+    pub has_high: bool,
+    pub order_pk: bool,
+    pub reverse: bool,
+    pub text: str,
+}
+
+struct CPred {
+    col: u64,
+    op: u8,
+    lit: Value,
+}
+
+struct RowHit {
+    key: Vec<u8>,
+    vals: Vec<Value>,
+}
+
+pub struct ExecResult {
+    pub kind: str,
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<Value>>,
+    pub affected: u64,
+    pub message: str,
+}
+
+priv fn result_rows(columns: Vec<str>, rows: Vec<Vec<Value>>) -> ExecResult {
+    ExecResult { kind: "rows".clone(), columns: columns.clone(), rows: rows.clone(), affected: 0u64, message: "".clone() }
+}
+
+priv fn result_ok(affected: u64, message: str) -> ExecResult {
+    ExecResult {
+        kind: "ok".clone(),
+        columns: Vec.new<str>(),
+        rows: Vec.new<Vec<Value>>(),
+        affected: affected,
+        message: message.clone(),
+    }
+}
+
+priv fn result_explain(text: str) -> ExecResult {
+    ExecResult {
+        kind: "explain".clone(),
+        columns: Vec.new<str>(),
+        rows: Vec.new<Vec<Value>>(),
+        affected: 0u64,
+        message: text.clone(),
+    }
+}
+
+pub fn col_index(table: Table, name: str) -> Option<u64> {
+    for i in 0..table.columns.len() {
+        if std.text.cmp(table.columns[i].name, name) == .Equal {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn pk_col_index(table: Table) -> u64 {
+    for i in 0..table.columns.len() {
+        if table.columns[i].pk { return i }
+    }
+    0u64
+}
+
+pub fn lit_to_value(lit: Lit) -> Value {
+    match lit {
+        .Null => .Null,
+        .Int { v } => .Int { v: v },
+        .Text { v } => .Text { v: v.clone() },
+    }
+}
+
+priv fn lit_type_ok(ty: u8, lit: Lit) -> bool {
+    match lit {
+        .Null => true,
+        .Int { v } => {
+            let _ = v
+            ty == TY_INT
+        }
+        .Text { v } => {
+            let _ = v
+            ty == TY_TEXT
+        }
+    }
+}
+
+priv fn lit_to_pk_key(table: Table, lit: Lit) -> Option<Vec<u8>> {
+    match lit {
+        .Null => .None,
+        .Int { v } => {
+            if table.key_kind == KEY_INT { .Some(encode_i64_key(v)) } else { .None }
+        }
+        .Text { v } => {
+            if table.key_kind == KEY_TEXT { .Some(std.bytes.of_str(v)) } else { .None }
+        }
+    }
+}
+
+/// Builds a plan for a single-table query. Primary-key equality and range predicates select
+/// B+tree point/range access; everything else is a full table scan.
+pub fn build_plan(db: Db, ti: u64, preds: [Pred], order_set: bool, order_col: str, order_desc: bool, explain: bool) -> Plan fails { DbError } {
+    let table: Table = db.tables[ti]
+    let kind: u8 = PLAN_FULL
+    let point_key: Vec<u8> = Vec.new<u8>()
+    let low: Vec<u8> = Vec.new<u8>()
+    let low_incl: bool = true
+    let high: Vec<u8> = Vec.new<u8>()
+    let high_incl: bool = true
+    let has_high: bool = false
+    let has_low: bool = false
+    let pk: u64 = pk_col_index(table)
+    let has_pk: bool = table.key_kind != KEY_AUTO
+    if has_pk {
+        for i in 0..preds.len() {
+            let p: Pred = preds[i]
+            if col_index(table, p.col) is .Some(ci) {
+                if ci == pk {
+                    if p.op == OP_EQ && kind != PLAN_POINT {
+                        if lit_to_pk_key(table, p.lit) is .Some(k) {
+                            point_key = k
+                            kind = PLAN_POINT
+                        }
+                    } else if p.op == OP_GT || p.op == OP_GE {
+                        if !has_low {
+                            if lit_to_pk_key(table, p.lit) is .Some(k) {
+                                low = k
+                                low_incl = p.op == OP_GE
+                                has_low = true
+                            }
+                        }
+                    } else if p.op == OP_LT || p.op == OP_LE {
+                        if !has_high {
+                            if lit_to_pk_key(table, p.lit) is .Some(k) {
+                                high = k
+                                high_incl = p.op == OP_LE
+                                has_high = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if kind != PLAN_POINT && (has_low || has_high) && has_pk {
+        kind = PLAN_RANGE
+    }
+    let order_pk: bool = false
+    let reverse: bool = false
+    if order_set && has_pk {
+        if col_index(table, order_col) is .Some(oi) {
+            if oi == pk {
+                order_pk = true
+                reverse = order_desc
+                if kind == PLAN_FULL { kind = PLAN_ORDER }
+            }
+        }
+    }
+    let text: str = "".clone()
+    if explain {
+        text = plan_text(table, kind, preds.len(), order_set, order_col, order_desc, point_key.view_of(), has_low, low.view_of(), high.view_of(), has_high)
+    }
+    Plan {
+        kind: kind,
+        table: table.name.clone(),
+        point_key: point_key,
+        low: low,
+        low_incl: low_incl,
+        high: high,
+        high_incl: high_incl,
+        has_high: has_high,
+        order_pk: order_pk,
+        reverse: reverse,
+        text: text,
+    }
+}
+
+priv fn plan_text(table: Table, kind: u8, npreds: u64, order_set: bool, order_col: str, order_desc: bool, point_key: [u8], has_low: bool, low: [u8], high: [u8], has_high: bool) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(160u64)
+    if kind == PLAN_POINT {
+        b.push_str("INDEX POINT LOOKUP table=${table.name} uses primary B+tree point seek")
+    } else if kind == PLAN_RANGE {
+        b.push_str("INDEX RANGE SCAN table=${table.name} uses primary B+tree range seek (low=${has_low} high=${has_high})")
+    } else if kind == PLAN_ORDER {
+        b.push_str("INDEX ORDER SCAN table=${table.name} full primary-key B+tree scan already ordered")
+    } else {
+        b.push_str("FULL SCAN table=${table.name}")
+    }
+    b.push_str(" filters=${npreds}")
+    if order_set {
+        b.push_str(" order_by=${order_col}")
+        if order_desc { b.push_str(" desc") }
+    }
+    b.push_str(" key_len=${point_key.len}")
+    b.push_str(" low_len=${low.len} high_len=${high.len}")
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Predicates / filtering
+// ---------------------------------------------------------------------------
+
+priv fn compile_preds(table: Table, preds: [Pred]) -> Vec<CPred> fails { DbError } {
+    let out: Vec<CPred> = Vec.with_capacity<CPred>(preds.len())
+    for i in 0..preds.len() {
+        let p: Pred = preds[i]
+        let ci: u64 = match col_index(table, p.col) {
+            .Some(x) => x,
+            .None => return fail db_error("unknown_column", "unknown column ${p.col}"),
+        }
+        if !lit_type_ok(table.columns[ci].ty, p.lit) {
+            return fail db_error("type_mismatch", "literal type does not match column ${p.col}")
+        }
+        out.push(CPred { col: ci, op: p.op, lit: lit_to_value(p.lit) })
+    }
+    out
+}
+
+priv fn eval_cpred(cp: CPred, vals: [Value]) -> bool {
+    let lv: Value = vals[cp.col]
+    let c: i32 = value_cmp(lv, cp.lit)
+    if cp.op == OP_EQ { c == 0i32 }
+    else if cp.op == OP_LT { c < 0i32 }
+    else if cp.op == OP_LE { c <= 0i32 }
+    else if cp.op == OP_GT { c > 0i32 }
+    else if cp.op == OP_GE { c >= 0i32 }
+    else if cp.op == OP_NE { c != 0i32 }
+    else { false }
+}
+
+priv fn row_matches(vals: [Value], preds: [CPred]) -> bool {
+    for i in 0..preds.len() {
+        if !eval_cpred(preds[i], vals) { return false }
+    }
+    true
+}
+
+/// Scans a table according to the plan, decodes rows, and applies residual predicates.
+priv fn scan_hits(db: Db, ti: u64, preds: [CPred], plan: Plan) -> Vec<RowHit> fails { DbError } {
+    let table: Table = db.tables[ti]
+    let root: u32 = table.root
+    let hits: Vec<RowHit> = Vec.new<RowHit>()
+    let kvs: Vec<KV> = Vec.new<KV>()
+    if plan.kind == PLAN_POINT {
+        match btree_get(db.pager, root, plan.point_key.view_of()) {
+            .Some(v) => kvs.push(KV { key: plan.point_key.clone(), val: v }),
+            .None => {}
+        }
+    } else if plan.kind == PLAN_RANGE {
+        if plan.has_high {
+            kvs = btree_scan(db.pager, root, plan.low.view_of(), plan.low_incl, plan.high.view_of(), plan.high_incl, true, 0u64)
+        } else {
+            let empty: Vec<u8> = Vec.new<u8>()
+            if plan.low.len() > 0u64 {
+                kvs = btree_scan(db.pager, root, plan.low.view_of(), plan.low_incl, empty.view_of(), true, false, 0u64)
+            } else {
+                kvs = btree_scan(db.pager, root, empty.view_of(), true, empty.view_of(), true, false, 0u64)
+            }
+        }
+    } else {
+        let empty: Vec<u8> = Vec.new<u8>()
+        kvs = btree_scan(db.pager, root, empty.view_of(), true, empty.view_of(), true, false, 0u64)
+    }
+    for i in 0..kvs.len() {
+        let vals: Vec<Value> = decode_row(table.columns.view_of(), kvs[i].val.view_of())?
+        if row_matches(vals.view_of(), preds) {
+            hits.push(RowHit { key: kvs[i].key.clone(), vals: vals })
+        }
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+priv struct PendingRow {
+    key: Vec<u8>,
+    row: Vec<u8>,
+}
+
+priv struct CSet {
+    col: u64,
+    val: Value,
+}
+
+priv fn ordering_of(c: i32) -> std.Ordering {
+    if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+}
+
+priv fn exec_create(mut db: Db, table: str, cols: Vec<Column>) -> ExecResult fails { DbError } {
+    db_create_table(mut db, table, cols.view_of())?
+    result_ok(0u64, "table created")
+}
+
+priv fn exec_insert(mut db: Db, table_name: str, col_names: Vec<str>, rows: Vec<Vec<Lit>>) -> ExecResult fails { DbError } {
+    let ti: u64 = match db_table_index(db, table_name) {
+        .Some(x) => x,
+        .None => return fail db_error("unknown_table", "unknown table ${table_name}"),
+    }
+    let ncols: u64 = db.tables[ti].columns.len()
+    // map statement columns -> table column indices
+    let map_idx: Vec<u64> = Vec.with_capacity<u64>(if col_names.len() > 0u64 { col_names.len() } else { ncols })
+    if col_names.len() == 0u64 {
+        for i in 0..ncols { map_idx.push(i) }
+    } else {
+        let seen_cols: std.Set<u64> = std.Set.new<u64>()
+        for i in 0..col_names.len() {
+            let ci: u64 = match col_index(db.tables[ti], col_names[i]) {
+                .Some(x) => x,
+                .None => return fail db_error("unknown_column", "unknown column ${col_names[i]}"),
+            }
+            if !seen_cols.insert(ci) {
+                return fail db_error("duplicate_column", "column listed twice")
+            }
+            map_idx.push(ci)
+        }
+    }
+    let pending: Vec<PendingRow> = Vec.with_capacity<PendingRow>(rows.len())
+    let seen_keys: std.Set<Vec<u8>> = std.Set.new<Vec<u8>>()
+    let next_id: u64 = db.tables[ti].next_rowid
+    let pk_idx: u64 = pk_col_index(db.tables[ti])
+    let key_kind: u8 = db.tables[ti].key_kind
+    for r in 0..rows.len() {
+        let row: Vec<Lit> = rows[r]
+        if row.len() != map_idx.len() {
+            return fail db_error("column_count", "INSERT value count does not match column list")
+        }
+        let vals: Vec<Value> = Vec.with_capacity<Value>(ncols)
+        for j in 0..ncols { vals.push(.Null) }
+        for j in 0..row.len() {
+            let ci: u64 = map_idx[j]
+            if !lit_type_ok(db.tables[ti].columns[ci].ty, row[j]) {
+                return fail db_error("type_mismatch", "value type does not match column ${db.tables[ti].columns[ci].name}")
+            }
+            vals[ci] = lit_to_value(row[j])
+        }
+        // primary key validation and encoding
+        let key: Vec<u8> = if key_kind == KEY_AUTO {
+            let id: u64 = next_id
+            next_id = next_id + 1u64
+            encode_rowid_key(id)
+        } else {
+            match vals[pk_idx] {
+                .Null => return fail db_error("null_primary_key", "PRIMARY KEY cannot be NULL"),
+                .Int { v } => {
+                    if key_kind == KEY_INT { encode_i64_key(v) } else { return fail db_error("type_mismatch", "primary key type mismatch") }
+                }
+                .Text { v } => {
+                    if key_kind == KEY_TEXT { std.bytes.of_str(v) } else { return fail db_error("type_mismatch", "primary key type mismatch") }
+                }
+            }
+        }
+        if !seen_keys.insert(key.clone()) {
+            return fail db_error("duplicate_key", "duplicate primary key in INSERT")
+        }
+        if db_latest_get(db, table_name, key.view_of()) is .Some(_) {
+            return fail db_error("duplicate_key", "primary key already exists")
+        }
+        let rowbytes: Vec<u8> = encode_row(db.tables[ti].columns.view_of(), vals.view_of())?
+        if rowbytes.len() > MAX_VALUE {
+            return fail db_error("row_too_large", "encoded row exceeds 3000 bytes")
+        }
+        pending.push(PendingRow { key: key, row: rowbytes })
+    }
+    let tx: u64 = db_begin(mut db)
+    for i in 0..pending.len() {
+        db_txn_put(mut db, tx, table_name, pending[i].key.view_of(), pending[i].row.view_of())?
+    }
+    db.tables[ti].next_rowid = next_id
+    let _ = db_commit(mut db, tx)?
+    result_ok(pending.len(), "rows inserted")
+}
+
+priv fn compile_sets(table: Table, sets: [Assign]) -> Vec<CSet> fails { DbError } {
+    let out: Vec<CSet> = Vec.with_capacity<CSet>(sets.len())
+    for i in 0..sets.len() {
+        let ci: u64 = match col_index(table, sets[i].col) {
+            .Some(x) => x,
+            .None => return fail db_error("unknown_column", "unknown column ${sets[i].col}"),
+        }
+        if !lit_type_ok(table.columns[ci].ty, sets[i].lit) {
+            return fail db_error("type_mismatch", "value type does not match column ${sets[i].col}")
+        }
+        out.push(CSet { col: ci, val: lit_to_value(sets[i].lit) })
+    }
+    out
+}
+
+priv fn key_for_row(table: Table, vals: [Value]) -> Vec<u8> fails { DbError } {
+    if table.key_kind == KEY_AUTO {
+        return fail db_error("internal", "auto key cannot be computed from row")
+    }
+    let pk: u64 = pk_col_index(table)
+    match vals[pk] {
+        .Null => fail db_error("null_primary_key", "PRIMARY KEY cannot be NULL"),
+        .Int { v } => if table.key_kind == KEY_INT { encode_i64_key(v) } else { fail db_error("type_mismatch", "primary key type mismatch") },
+        .Text { v } => if table.key_kind == KEY_TEXT { std.bytes.of_str(v) } else { fail db_error("type_mismatch", "primary key type mismatch") },
+    }
+}
+
+priv fn exec_update(mut db: Db, table_name: str, sets: Vec<Assign>, where: Vec<Pred>) -> ExecResult fails { DbError } {
+    let ti: u64 = match db_table_index(db, table_name) {
+        .Some(x) => x,
+        .None => return fail db_error("unknown_table", "unknown table ${table_name}"),
+    }
+    let csets: Vec<CSet> = compile_sets(db.tables[ti], sets.view_of())?
+    let cpreds: Vec<CPred> = compile_preds(db.tables[ti], where.view_of())?
+    let plan: Plan = build_plan(db, ti, where.view_of(), false, "", false, false)?
+    let hits: Vec<RowHit> = scan_hits(db, ti, cpreds.view_of(), plan)?
+    if hits.len() == 0u64 { return result_ok(0u64, "rows updated") }
+    let tx: u64 = db_begin(mut db)
+    let key_kind: u8 = db.tables[ti].key_kind
+    let pk_idx: u64 = pk_col_index(db.tables[ti])
+    let affected: u64 = 0u64
+    for h in 0..hits.len() {
+        let newvals: Vec<Value> = Vec.with_capacity<Value>(hits[h].vals.len())
+        for j in 0..hits[h].vals.len() {
+            newvals.push(value_clone(hits[h].vals[j]))
+        }
+        for s in 0..csets.len() {
+            newvals[csets[s].col] = value_clone(csets[s].val)
+        }
+        // type check for assigned pk
+        let _ = pk_idx
+        let rowbytes: Vec<u8> = encode_row(db.tables[ti].columns.view_of(), newvals.view_of())?
+        if rowbytes.len() > MAX_VALUE {
+            db_abort(mut db, tx)
+            return fail db_error("row_too_large", "encoded row exceeds 3000 bytes")
+        }
+        if key_kind == KEY_AUTO {
+            db_txn_put(mut db, tx, table_name, hits[h].key.view_of(), rowbytes.view_of())?
+        } else {
+            let newkey: Vec<u8> = key_for_row(db.tables[ti], newvals.view_of())?
+            let changed: bool = bytes_cmp_i32(newkey.view_of(), hits[h].key.view_of()) != 0i32
+            if changed {
+                if db_txn_get(db, tx, table_name, newkey.view_of())? is .Some(_) {
+                    db_abort(mut db, tx)
+                    return fail db_error("duplicate_key", "primary key already exists")
+                }
+                db_txn_delete(mut db, tx, table_name, hits[h].key.view_of())?
+                db_txn_put(mut db, tx, table_name, newkey.view_of(), rowbytes.view_of())?
+            } else {
+                db_txn_put(mut db, tx, table_name, newkey.view_of(), rowbytes.view_of())?
+            }
+        }
+        affected = affected + 1u64
+    }
+    let _ = db_commit(mut db, tx)?
+    result_ok(affected, "rows updated")
+}
+
+priv fn exec_delete(mut db: Db, table_name: str, where: Vec<Pred>) -> ExecResult fails { DbError } {
+    let ti: u64 = match db_table_index(db, table_name) {
+        .Some(x) => x,
+        .None => return fail db_error("unknown_table", "unknown table ${table_name}"),
+    }
+    let cpreds: Vec<CPred> = compile_preds(db.tables[ti], where.view_of())?
+    let plan: Plan = build_plan(db, ti, where.view_of(), false, "", false, false)?
+    let hits: Vec<RowHit> = scan_hits(db, ti, cpreds.view_of(), plan)?
+    if hits.len() == 0u64 { return result_ok(0u64, "rows deleted") }
+    let tx: u64 = db_begin(mut db)
+    for h in 0..hits.len() {
+        db_txn_delete(mut db, tx, table_name, hits[h].key.view_of())?
+    }
+    let _ = db_commit(mut db, tx)?
+    result_ok(hits.len(), "rows deleted")
+}
+
+priv fn exec_select(mut db: Db, table_name: str, items: Vec<SelItem>, where: Vec<Pred>, order_set: bool, order_col: str, order_desc: bool, limit_set: bool, limit: u64) -> ExecResult fails { DbError } {
+    let ti: u64 = match db_table_index(db, table_name) {
+        .Some(x) => x,
+        .None => return fail db_error("unknown_table", "unknown table ${table_name}"),
+    }
+    let table: Table = db.tables[ti]
+    let cpreds: Vec<CPred> = compile_preds(table, where.view_of())?
+    let plan: Plan = build_plan(db, ti, where.view_of(), order_set, order_col, order_desc, false)?
+    let hits: Vec<RowHit> = scan_hits(db, ti, cpreds.view_of(), plan)?
+    // ordering
+    let out_cols: Vec<str> = Vec.new<str>()
+    let proj: Vec<u64> = Vec.new<u64>()
+    let is_count: bool = false
+    for i in 0..items.len() {
+        if items[i].count_star {
+            is_count = true
+        } else if items[i].star {
+            for c in 0..table.columns.len() {
+                out_cols.push(table.columns[c].name.clone())
+                proj.push(c)
+            }
+        } else {
+            let ci: u64 = match col_index(table, items[i].name) {
+                .Some(x) => x,
+                .None => return fail db_error("unknown_column", "unknown column ${items[i].name}"),
+            }
+            out_cols.push(items[i].name.clone())
+            proj.push(ci)
+        }
+    }
+    if is_count {
+        let rows: Vec<Vec<Value>> = Vec.new<Vec<Value>>()
+        let r: Vec<Value> = Vec.new<Value>()
+        r.push(.Int { v: hits.len().to_i64() })
+        rows.push(r)
+        let cols: Vec<str> = Vec.new<str>()
+        cols.push("count".clone())
+        return result_rows(cols, rows)
+    }
+    if order_set {
+        if plan.order_pk {
+            if plan.reverse {
+                hits.reverse()
+            }
+        } else {
+            let oi: u64 = match col_index(table, order_col) {
+                .Some(x) => x,
+                .None => return fail db_error("unknown_column", "unknown column ${order_col}"),
+            }
+            let idx: u64 = oi
+            hits.sort_by(|a: RowHit, b: RowHit| -> std.Ordering {
+                ordering_of(value_cmp(a.vals[idx], b.vals[idx]))
+            })
+            if order_desc {
+                hits.reverse()
+            }
+        }
+    }
+    let rows: Vec<Vec<Value>> = Vec.new<Vec<Value>>()
+    for h in 0..hits.len() {
+        if limit_set && limit > 0u64 && rows.len() >= limit { break }
+        if limit_set && limit == 0u64 { break }
+        let outrow: Vec<Value> = Vec.with_capacity<Value>(proj.len())
+        for j in 0..proj.len() {
+            outrow.push(value_clone(hits[h].vals[proj[j]]))
+        }
+        rows.push(outrow)
+    }
+    result_rows(out_cols, rows)
+}
+
+priv fn explain_for(mut db: Db, ps: ParsedStmt) -> ExecResult fails { DbError } {
+    match ps.stmt {
+        .Select { table, items, where, order_set, order_col, order_desc, limit_set, limit } => {
+            let ti: u64 = match db_table_index(db, table) {
+                .Some(x) => x,
+                .None => return fail db_error("unknown_table", "unknown table ${table}"),
+            }
+            let _ = items
+            let plan: Plan = build_plan(db, ti, where.view_of(), order_set, order_col, order_desc, true)?
+            let b: std.text.Builder = std.text.Builder.with_capacity(plan.text.len + 64u64)
+            b.push_str(plan.text)
+            if limit_set { b.push_str(" limit=${limit}") }
+            result_explain(b.finish())
+        }
+        .Update { table, sets, where } => {
+            let ti: u64 = match db_table_index(db, table) {
+                .Some(x) => x,
+                .None => return fail db_error("unknown_table", "unknown table ${table}"),
+            }
+            let _ = sets
+            let plan: Plan = build_plan(db, ti, where.view_of(), false, "", false, true)?
+            result_explain(plan.text)
+        }
+        .Delete { table, where } => {
+            let ti: u64 = match db_table_index(db, table) {
+                .Some(x) => x,
+                .None => return fail db_error("unknown_table", "unknown table ${table}"),
+            }
+            let plan: Plan = build_plan(db, ti, where.view_of(), false, "", false, true)?
+            result_explain(plan.text)
+        }
+        .Insert { table, cols, rows } => {
+            let _ = db
+            let _ = cols
+            result_explain("INSERT INTO ${table} rows=${rows.len()} (B+tree primary-key writes)")
+        }
+        .Create { table, cols } => {
+            let _ = db
+            let _ = cols
+            result_explain("CREATE TABLE ${table} (allocates B+tree root page, updates catalog)")
+        }
+    }
+}
+
+/// Executes one SQL string (which may contain several `;`-separated statements) and returns
+/// the result of the last statement.
+pub fn sql_exec(mut db: Db, sql: str) -> ExecResult fails { DbError } {
+    let parsed: Vec<ParsedStmt> = parse_sql(sql)?
+    if parsed.len() == 0u64 {
+        return result_ok(0u64, "empty")
+    }
+    let last: ExecResult = result_ok(0u64, "")
+    for i in 0..parsed.len() {
+        let ps: ParsedStmt = parsed[i]
+        if ps.explain {
+            last = explain_for(mut db, ps)?
+            continue
+        }
+        last = match ps.stmt {
+            .Create { table, cols } => exec_create(mut db, table, cols)?,
+            .Insert { table, cols, rows } => exec_insert(mut db, table, cols, rows)?,
+            .Select { table, items, where, order_set, order_col, order_desc, limit_set, limit } => {
+                exec_select(mut db, table, items, where, order_set, order_col, order_desc, limit_set, limit)?
+            }
+            .Update { table, sets, where } => exec_update(mut db, table, sets, where)?,
+            .Delete { table, where } => exec_delete(mut db, table, where)?,
+        }
+    }
+    last
+}
+
+pub struct SqlOutcome {
+    pub ok: bool,
+    pub code: str,
+    pub msg: str,
+    pub result: ExecResult,
+}
+
+/// Runs SQL and captures typed failures as data (used by CLI and HTTP boundary).
+pub fn sql_try(mut db: Db, sql: str) -> SqlOutcome {
+    try {
+        let r: ExecResult = sql_exec(mut db, sql)?
+        SqlOutcome { ok: true, code: "".clone(), msg: "".clone(), result: r }
+    } catch {
+        DbError { code, msg } => SqlOutcome {
+            ok: false,
+            code: code.clone(),
+            msg: msg.clone(),
+            result: result_ok(0u64, msg),
+        }
+    }
+}

@@ -1,0 +1,64 @@
+namespace blood_db
+
+priv fn post_sql(sql: str) -> http.Response needs { http.App } {
+    let body: str = "{\"sql\":\"${json_escape(sql)}\"}"
+    http.call(.Post, "/api/exec", "content-type: application/json\r\n", body)
+}
+
+test "http: console, health and stats endpoints" {
+    provide { App } {
+        let page: http.Response = http.call(.Get, "/")
+        assert page.status == 200u16
+        assert page.content_type.starts_with("text/html")
+        let health: http.Response = http.call(.Get, "/api/health")
+        assert health.status == 200u16
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        assert stats.status == 200u16
+        let body: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(body, "\"pages\"")
+        assert std.text.contains(body, "\"wal_bytes\"")
+        assert std.text.contains(body, "\"uptime_ms\"")
+    }
+}
+
+test "http: exec create insert select, tables, rows" {
+    provide { App } {
+        let c: http.Response = post_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        assert c.status == 200u16
+        let i: http.Response = post_sql("INSERT INTO items VALUES (1, 'bolt'), (2, 'nut')")
+        assert i.status == 200u16
+        let q: http.Response = post_sql("SELECT id, name FROM items WHERE id = 1")
+        assert q.status == 200u16
+        let qb: str = std.text.from_utf8_lossy(q.body.as_bytes())
+        assert std.text.contains(qb, "\"ok\":true")
+        assert std.text.contains(qb, "[1,\"bolt\"]")
+        assert std.text.contains(qb, "\"row_count\":1")
+        let ts: http.Response = http.call(.Get, "/api/tables")
+        assert ts.status == 200u16
+        let tb: str = std.text.from_utf8_lossy(ts.body.as_bytes())
+        assert std.text.contains(tb, "\"name\":\"items\"")
+        assert std.text.contains(tb, "\"rows\":2")
+        let rows: http.Response = http.call(.Get, "/api/tables/items/rows?limit=1&offset=1")
+        assert rows.status == 200u16
+        let rb: str = std.text.from_utf8_lossy(rows.body.as_bytes())
+        assert std.text.contains(rb, "\"name\":\"nut\"")
+        let missing: http.Response = http.call(.Get, "/api/tables/nope/rows")
+        assert missing.status == 404u16
+    }
+}
+
+test "http: bad SQL is 400 and bad JSON is 400" {
+    provide { App } {
+        let bad: http.Response = post_sql("SELECT * FROM missing")
+        assert bad.status == 400u16
+        let bb: str = std.text.from_utf8_lossy(bad.body.as_bytes())
+        assert std.text.contains(bb, "\"ok\":false")
+        assert std.text.contains(bb, "unknown_table")
+        let badsyntax: http.Response = post_sql("SELEKT 1")
+        assert badsyntax.status == 400u16
+        let broken: http.Response = http.call(.Post, "/api/exec", "content-type: application/json\r\n", "{broken")
+        assert broken.status == 400u16
+        let notfound: http.Response = http.call(.Get, "/api/nope")
+        assert notfound.status == 404u16
+    }
+}

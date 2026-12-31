@@ -1,0 +1,108 @@
+namespace blood_db
+
+priv fn sql_db() -> Db fails { DbError } {
+    let db: Db = Db.new()
+    let _r: ExecResult = sql_exec(mut db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)")?
+    db
+}
+
+test "sql: create, insert, select, where, order, limit, count" {
+    let db: Db = sql_db()?
+    let _ = sql_exec(mut db, "INSERT INTO t VALUES (1, 'ada', 10)")?
+    let _ = sql_exec(mut db, "INSERT INTO t VALUES (2, 'bob', 7)")?
+    let _ = sql_exec(mut db, "INSERT INTO t VALUES (3, 'cat', 20)")?
+    let r: ExecResult = sql_exec(mut db, "SELECT id, name FROM t WHERE id = 2")?
+    assert r.kind == "rows"
+    assert r.columns.len() == 2u64
+    assert r.rows.len() == 1u64
+    assert value_cmp(r.rows[0][0], .Int { v: 2i64 }) == 0i32
+    assert value_cmp(r.rows[0][1], .Text { v: "bob" }) == 0i32
+    let w: ExecResult = sql_exec(mut db, "SELECT id FROM t WHERE n > 5 AND name = 'ada'")?
+    assert w.rows.len() == 1u64
+    let o: ExecResult = sql_exec(mut db, "SELECT id FROM t ORDER BY n DESC LIMIT 2")?
+    assert o.rows.len() == 2u64
+    assert value_cmp(o.rows[0][0], .Int { v: 3i64 }) == 0i32
+    assert value_cmp(o.rows[1][0], .Int { v: 1i64 }) == 0i32
+    let c: ExecResult = sql_exec(mut db, "SELECT count(*) FROM t")?
+    assert c.rows.len() == 1u64
+    assert value_cmp(c.rows[0][0], .Int { v: 3i64 }) == 0i32
+    let all: ExecResult = sql_exec(mut db, "SELECT * FROM t")?
+    assert all.columns.len() == 3u64
+    assert all.rows.len() == 3u64
+}
+
+test "sql: insert columns, update, delete, range" {
+    let db: Db = sql_db()?
+    let _ = sql_exec(mut db, "INSERT INTO t (id, name) VALUES (1, 'ada')")?
+    let _ = sql_exec(mut db, "INSERT INTO t VALUES (2, 'bob', 5)")?
+    let _ = sql_exec(mut db, "INSERT INTO t VALUES (3, 'cat', 9)")?
+    let _ = sql_exec(mut db, "UPDATE t SET n = 3 WHERE id = 1")?
+    let r: ExecResult = sql_exec(mut db, "SELECT n FROM t WHERE id = 1")?
+    assert value_cmp(r.rows[0][0], .Int { v: 3i64 }) == 0i32
+    let _ = sql_exec(mut db, "DELETE FROM t WHERE id = 2")?
+    let a: ExecResult = sql_exec(mut db, "SELECT id FROM t ORDER BY id")?
+    assert a.rows.len() == 2u64
+    assert value_cmp(a.rows[0][0], .Int { v: 1i64 }) == 0i32
+    assert value_cmp(a.rows[1][0], .Int { v: 3i64 }) == 0i32
+    let range: ExecResult = sql_exec(mut db, "SELECT id FROM t WHERE id >= 2 AND id <= 3")?
+    assert range.rows.len() == 1u64
+    assert value_cmp(range.rows[0][0], .Int { v: 3i64 }) == 0i32
+    let up: ExecResult = sql_exec(mut db, "UPDATE t SET id = 5 WHERE id = 3")?
+    assert up.affected == 1u64
+    let g: ExecResult = sql_exec(mut db, "SELECT name FROM t WHERE id = 5")?
+    assert value_cmp(g.rows[0][0], .Text { v: "cat" }) == 0i32
+    assert sql_exec(mut db, "SELECT id FROM t WHERE id = 3")?.rows.len() == 0u64
+}
+
+test "sql: text primary key" {
+    let db: Db = Db.new()
+    let _ = sql_exec(mut db, "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)")?
+    let _ = sql_exec(mut db, "INSERT INTO kv VALUES ('a', 1)")?
+    let _ = sql_exec(mut db, "INSERT INTO kv VALUES ('b', 2)")?
+    let _ = sql_exec(mut db, "INSERT INTO kv VALUES ('c', 3)")?
+    let r: ExecResult = sql_exec(mut db, "SELECT v FROM kv WHERE k = 'b'")?
+    assert value_cmp(r.rows[0][0], .Int { v: 2i64 }) == 0i32
+    let range: ExecResult = sql_exec(mut db, "SELECT k FROM kv WHERE k >= 'b'")?
+    assert range.rows.len() == 2u64
+    assert value_cmp(range.rows[0][0], .Text { v: "b" }) == 0i32
+}
+
+test "sql: auto rowid table without primary key" {
+    let db: Db = Db.new()
+    let _ = sql_exec(mut db, "CREATE TABLE logs (msg TEXT, n INTEGER)")?
+    let _ = sql_exec(mut db, "INSERT INTO logs VALUES ('a', 1)")?
+    let _ = sql_exec(mut db, "INSERT INTO logs VALUES ('b', 2)")?
+    let r: ExecResult = sql_exec(mut db, "SELECT msg FROM logs ORDER BY n DESC LIMIT 1")?
+    assert value_cmp(r.rows[0][0], .Text { v: "b" }) == 0i32
+    let _ = sql_exec(mut db, "DELETE FROM logs WHERE n = 1")?
+    let cnt: ExecResult = sql_exec(mut db, "SELECT count(*) FROM logs")?
+    assert value_cmp(cnt.rows[0][0], .Int { v: 1i64 }) == 0i32
+}
+
+test "sql: explain uses index for primary key lookup" {
+    let db: Db = sql_db()?
+    let p: ExecResult = sql_exec(mut db, "EXPLAIN SELECT * FROM t WHERE id = 1")?
+    assert p.kind == "explain"
+    assert std.text.contains(p.message, "INDEX POINT LOOKUP")
+    let r: ExecResult = sql_exec(mut db, "EXPLAIN SELECT * FROM t WHERE n > 5")?
+    assert std.text.contains(r.message, "FULL SCAN")
+    let o: ExecResult = sql_exec(mut db, "EXPLAIN SELECT * FROM t ORDER BY id")?
+    assert std.text.contains(o.message, "INDEX ORDER SCAN")
+}
+
+test "sql: errors are typed and do not trap" {
+    let db: Db = sql_db()?
+    let e1: str = try { let _ = sql_exec(mut db, "SELECT * FROM nope")?; "none" } catch { DbError { code, msg } => code.clone() }
+    assert std.text.cmp(e1, "unknown_table") == .Equal
+    let e2: str = try { let _ = sql_exec(mut db, "SELECT zzz FROM t")?; "none" } catch { DbError { code, msg } => code.clone() }
+    assert std.text.cmp(e2, "unknown_column") == .Equal
+    let e3: str = try { let _ = sql_exec(mut db, "SELEKT 1")?; "none" } catch { DbError { code, msg } => code.clone() }
+    assert std.text.cmp(e3, "syntax") == .Equal
+    let e4: str = try { let _ = sql_exec(mut db, "INSERT INTO t VALUES (1, 42, 3)")?; "none" } catch { DbError { code, msg } => code.clone() }
+    assert std.text.cmp(e4, "type_mismatch") == .Equal
+    let _ = sql_exec(mut db, "INSERT INTO t VALUES (1, 'ada', 1)")?
+    let e5: str = try { let _ = sql_exec(mut db, "INSERT INTO t VALUES (1, 'dup', 2)")?; "none" } catch { DbError { code, msg } => code.clone() }
+    assert std.text.cmp(e5, "duplicate_key") == .Equal
+    let e6: str = try { let _ = sql_exec(mut db, "SELECT * FROM t WHERE id > 'x'")?; "none" } catch { DbError { code, msg } => code.clone() }
+    assert std.text.cmp(e6, "type_mismatch") == .Equal
+}

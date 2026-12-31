@@ -1,0 +1,216 @@
+namespace blood_db
+
+@derive(std.Json)
+struct ExecBody {
+    sql: str,
+}
+
+priv struct SrvState {
+    db: Db,
+    start_ns: u64,
+    data_dir: str,
+    persist: bool,
+}
+
+pub fn server_routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/health"),
+        http.get_route("/api/tables"),
+        http.post_route("/api/exec"),
+        http.get_route("/api/tables/{table}/rows"),
+        http.get_route("/api/stats"),
+    ]
+}
+
+priv fn json_res(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+pub fn list_tables(state: std.sync.Shared<std.sync.Mutex<SrvState>>) -> str {
+    std.sync.Shared.with_mutex(state, { s =>
+        let b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+        b.push_str("[")
+        for i in 0..s.db.tables.len() {
+            if i > 0u64 { b.push_str(",") }
+            let t: Table = s.db.tables[i]
+            let rows: u64 = btree_count(s.db.pager, t.root)
+            b.push_str(table_def_json(t, rows))
+        }
+        b.push_str("]")
+        b.finish()
+    })
+}
+
+pub fn table_rows_json(state: std.sync.Shared<std.sync.Mutex<SrvState>>, table_name: str, limit: u64, offset: u64) -> Option<str> {
+    std.sync.Shared.with_mutex(state, { s =>
+        let ti: u64 = match db_table_index(s.db, table_name) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let t: Table = s.db.tables[ti]
+        let empty: Vec<u8> = Vec.new<u8>()
+        let kvs: Vec<KV> = btree_scan(s.db.pager, t.root, empty.view_of(), true, empty.view_of(), true, false, 0u64)
+        let b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+        b.push_str("[")
+        let emitted: u64 = 0u64
+        for i in 0..kvs.len() {
+            if i < offset { continue }
+            if emitted >= limit { break }
+            let vals: Vec<Value> = decode_row(t.columns.view_of(), kvs[i].val.view_of()) catch {
+                DbError { .. } => Vec.new<Value>()
+            }
+            if emitted > 0u64 { b.push_str(",") }
+            b.push_str(row_object_json(t, vals))
+            emitted = emitted + 1u64
+        }
+        b.push_str("]")
+        .Some(b.finish())
+    })
+}
+
+pub fn stats_json(state: std.sync.Shared<std.sync.Mutex<SrvState>>, now: u64) -> str {
+    std.sync.Shared.with_mutex(state, { s =>
+        let pages: u64 = s.db.pager.pages.len()
+        let wal_bytes: u64 = s.db.wal.len()
+        let txns: u64 = s.db.commits
+        let tables: u64 = s.db.tables.len()
+        let uptime_ms: u64 = if now > s.start_ns { (now - s.start_ns) / 1000000u64 } else { 0u64 }
+        let b: std.text.Builder = std.text.Builder.with_capacity(160u64)
+        b.push_str("{\"pages\":")
+        b.push_u64(pages)
+        b.push_str(",\"wal_bytes\":")
+        b.push_u64(wal_bytes)
+        b.push_str(",\"txns\":")
+        b.push_u64(txns)
+        b.push_str(",\"tables\":")
+        b.push_u64(tables)
+        b.push_str(",\"uptime_ms\":")
+        b.push_u64(uptime_ms)
+        b.push_str("}")
+        b.finish()
+    })
+}
+
+priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<SrvState>>, req: http.Request) -> http.Response {
+    match req.route_id() {
+        0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        1u32 => json_res(200u16, "{\"ok\":true,\"service\":\"blooddb\"}"),
+        2u32 => json_res(200u16, list_tables(state)),
+        3u32 => {
+            let body: ExecBody = std.json.decode_bytes<ExecBody>(req.body_bytes()) catch {
+                _ => return json_res(400u16, error_api_json("invalid_json", "body must be {\"sql\":\"...\"}", 0u64))
+            }
+            let t0: u64 = std.perf.now_ns()
+            let out: SqlOutcome = std.sync.Shared.with_mutex(state, { mut s =>
+                sql_try(mut s.db, body.sql)
+            })
+            let t1: u64 = std.perf.now_ns()
+            let ms: u64 = (t1 - t0) / 1000000u64
+            if out.ok {
+                json_res(200u16, exec_api_json(out.result, ms))
+            } else {
+                json_res(400u16, error_api_json(out.code, out.msg, ms))
+            }
+        }
+        4u32 => {
+            let table_name: str = req.param(0u64) ?? ""
+            let q: str = std.bytes.to_str(req.query()) ?? ""
+            let limit: u64 = try {
+                let ls: str = std.url.query_param(q, "limit")?
+                std.num.parse_u64(ls)?
+            } catch {
+                _ => 50u64
+            }
+            let offset: u64 = try {
+                let os_: str = std.url.query_param(q, "offset")?
+                std.num.parse_u64(os_)?
+            } catch {
+                _ => 0u64
+            }
+            let lim: u64 = if limit > 1000u64 { 1000u64 } else { limit }
+            match table_rows_json(state, table_name, lim, offset) {
+                .Some(body) => json_res(200u16, body),
+                .None => json_res(404u16, error_api_json("unknown_table", "unknown table ${table_name}", 0u64)),
+            }
+        }
+        5u32 => json_res(200u16, stats_json(state, std.perf.now_ns())),
+        _ => json_res(404u16, error_api_json("not_found", "route not found", 0u64)),
+    }
+}
+
+priv fn make_mem_state() -> std.sync.Shared<std.sync.Mutex<SrvState>> {
+    std.sync.Shared.new_mutex<SrvState>(SrvState {
+        db: Db.new(),
+        start_ns: std.perf.now_ns(),
+        data_dir: "".clone(),
+        persist: false,
+    })
+}
+
+priv fn make_data_state(dir: str) -> std.sync.Shared<std.sync.Mutex<SrvState>> needs { std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.new_mutex<SrvState>(SrvState {
+        db: load_db_or_new(dir),
+        start_ns: std.perf.now_ns(),
+        data_dir: dir.clone(),
+        persist: true,
+    })
+}
+
+/// In-memory app used by server tests (no disk persistence).
+pub layer App: http.App {
+    let state: std.sync.Shared<std.sync.Mutex<SrvState>> = make_mem_state()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = server_routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        dispatch(state, req)
+    }
+}
+
+/// Disk-backed app used by `blooddb serve`: loads snapshot + WAL at startup and saves after exec.
+pub layer DataApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<SrvState>> = make_data_state(dir)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = server_routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let rid: u32 = req.route_id()
+        let res: http.Response = dispatch(state, req)
+        if rid == 3u32 && res.status == 200u16 {
+            let _ = std.sync.Shared.with_mutex(state, { mut s =>
+                let ok: bool = save_db_dir(mut s.db, s.data_dir.clone())
+                ok
+            })
+        }
+        res
+    }
+}
+
+/// Serves the HTTP API + SQL console on `port` with data persisted under `dir`.
+pub fn serve_http(dir: str, port: u16) -> u8 needs { std.sys.Host } {
+    provide { DataApp(dir.clone()) } {
+        std.sys.Stdio.eprintln("blooddb: http://127.0.0.1:${port} data=${dir}")
+        try {
+            http.serve(port)?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("blooddb: serve failed")
+                1u8
+            }
+        }
+    }
+}

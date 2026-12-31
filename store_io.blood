@@ -1,0 +1,68 @@
+namespace blood_db
+
+pub fn snapshot_path(dir: str) -> str {
+    if dir.len() > 0u64 && dir.byte(dir.len - 1u64) == 47u8 {
+        "${dir}snapshot"
+    } else {
+        "${dir}/snapshot"
+    }
+}
+
+pub fn wal_path(dir: str) -> str {
+    if dir.len() > 0u64 && dir.byte(dir.len - 1u64) == 47u8 {
+        "${dir}wal.log"
+    } else {
+        "${dir}/wal.log"
+    }
+}
+
+/// Loads snapshot + WAL from a data directory, replaying committed WAL page images.
+pub fn load_db_dir(dir: str) -> Db needs { std.sys.Fs } fails { DbError } {
+    if dir.len() > 0u64 {
+        std.sys.Fs.make_dir_all(dir) ?? ()
+    }
+    let snap: Vec<u8> = try {
+        std.sys.Fs.read(snapshot_path(dir))?
+    } catch {
+        _ => Vec.new<u8>()
+    }
+    let wal: Vec<u8> = try {
+        std.sys.Fs.read(wal_path(dir))?
+    } catch {
+        _ => Vec.new<u8>()
+    }
+    db_open(snap.view_of(), wal.view_of())?
+}
+
+pub fn load_db_or_new(dir: str) -> Db needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        load_db_dir(dir)?
+    } catch {
+        DbError { code, msg } => {
+            std.sys.Stdio.eprintln("blooddb: load failed (${code}: ${msg}), starting empty")
+            Db.new()
+        }
+    }
+}
+
+/// Writes snapshot + WAL. Returns false on I/O failure.
+pub fn save_db_dir(mut db: Db, dir: str) -> bool needs { std.sys.Fs } {
+    if dir.len() > 0u64 {
+        std.sys.Fs.make_dir_all(dir) ?? ()
+    }
+    let snap: Vec<u8> = db_snapshot(mut db)
+    let ok1: bool = try {
+        std.sys.Fs.write(snapshot_path(dir), snap)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok1 { return false }
+    let wal: Vec<u8> = db.wal.clone()
+    try {
+        std.sys.Fs.write(wal_path(dir), wal)?
+        true
+    } catch {
+        _ => false
+    }
+}

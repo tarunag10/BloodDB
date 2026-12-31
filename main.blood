@@ -1,3 +1,220 @@
 namespace blood_db
 
-pub fn main() -> u8 { 0u8 }
+priv fn usage() -> str {
+    "blooddb - embedded transactional database (B+tree + WAL + MVCC snapshots)\n\nusage: blooddb <command> [args]\n\ncommands:\n  exec \"<sql>\" [--data DIR] [--json]   run SQL (CREATE/INSERT/SELECT/UPDATE/DELETE/EXPLAIN)\n  shell [--data DIR]                  line-oriented REPL (statements end with ';')\n  bench [n] [--lookup-only]           run benchmark, print one JSON line\n  serve [--port N] [--data DIR]       HTTP API + browser SQL console\n  help | --help\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn print_result(r: ExecResult, as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        std.sys.Stdio.write_out("${exec_result_json(r)}\n") ?? ()
+        return
+    }
+    if r.kind == "explain" {
+        std.sys.Stdio.write_out("${r.message}\n") ?? ()
+        return
+    }
+    if r.kind == "ok" {
+        std.sys.Stdio.write_out("${r.message} (affected ${r.affected})\n") ?? ()
+        return
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    for i in 0..r.columns.len() {
+        if i > 0u64 { b.push_str(" | ") }
+        b.push_str(r.columns[i])
+    }
+    b.push_str("\n")
+    for rowi in 0..r.rows.len() {
+        let row: Vec<Value> = r.rows[rowi]
+        for j in 0..row.len() {
+            if j > 0u64 { b.push_str(" | ") }
+            b.push_str(value_text(row[j]))
+        }
+        b.push_str("\n")
+    }
+    b.push_str("(${r.rows.len()} rows)\n")
+    std.sys.Stdio.write_out(b.finish()) ?? ()
+}
+
+priv fn print_schema(db: Db, name: str) needs { std.sys.Stdio } {
+    let ti: u64 = match db_table_index(db, name) {
+        .Some(x) => x,
+        .None => {
+            std.sys.Stdio.eprintln("blooddb: unknown table ${name}")
+            return
+        }
+    }
+    let t: Table = db.tables[ti]
+    let b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    b.push_str("CREATE TABLE ${t.name} (")
+    for i in 0..t.columns.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(t.columns[i].name)
+        b.push_str(" ")
+        if t.columns[i].ty == TY_INT { b.push_str("INTEGER") } else { b.push_str("TEXT") }
+        if t.columns[i].pk { b.push_str(" PRIMARY KEY") }
+    }
+    b.push_str(");")
+    std.sys.Stdio.write_out("${b.finish()}\n") ?? ()
+}
+
+priv fn print_tables(db: Db) needs { std.sys.Stdio } {
+    for i in 0..db.tables.len() {
+        let t: Table = db.tables[i]
+        let rows: u64 = btree_count(db.pager, t.root)
+        std.sys.Stdio.write_out("${t.name} (${rows} rows)\n") ?? ()
+    }
+}
+
+priv fn shell_run(mut db: Db, dir: str) -> u8 needs { std.sys.Host } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)?
+    } catch {
+        _ => return 1u8
+    }
+    let text: str = std.bytes.to_str(raw.view_of()) ?? ""
+    let cur: str = "".clone()
+    let quit: bool = false
+    let dirty: bool = false
+    let code: u8 = 0u8
+    for line in text.lines() {
+        if quit { break }
+        let trimmed: str = line.trim()
+        if cur.len() == 0u64 && trimmed.starts_with(".") {
+            if trimmed == ".quit" || trimmed == ".exit" {
+                quit = true
+            } else if trimmed == ".tables" {
+                print_tables(db)
+            } else if trimmed.starts_with(".schema") {
+                let rest: str = trimmed[7u64..trimmed.len()].trim()
+                print_schema(db, rest)
+            } else {
+                std.sys.Stdio.eprintln("blooddb: unknown dot command ${trimmed}")
+            }
+            continue
+        }
+        cur = std.text.concat(cur, line)
+        cur = std.text.concat(cur, "\n")
+        if std.text.contains(cur, ";") {
+            let out: SqlOutcome = sql_try(mut db, cur)
+            if out.ok {
+                print_result(out.result, false)
+                dirty = true
+            } else {
+                std.sys.Stdio.eprintln("blooddb: ${out.msg}")
+                code = 1u8
+            }
+            cur = "".clone()
+        }
+    }
+    if cur.trim().len() > 0u64 {
+        let out: SqlOutcome = sql_try(mut db, cur)
+        if out.ok { print_result(out.result, false); dirty = true } else {
+            std.sys.Stdio.eprintln("blooddb: ${out.msg}")
+            code = 1u8
+        }
+    }
+    if dirty {
+        if !save_db_dir(mut db, dir) {
+            std.sys.Stdio.eprintln("blooddb: save failed")
+            return 1u8
+        }
+    }
+    code
+}
+
+priv fn run() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0u8
+    }
+    let cmd: str = args[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0u8
+    }
+    if cmd == "exec" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln(usage())
+            return 2u8
+        }
+        let sql: str = args[1u64]
+        let dir: str = flag_value(args, "--data", "blooddb-data")
+        let as_json: bool = has_flag(args, "--json")
+        let db: Db = try { load_db_dir(dir)? } catch {
+            DbError { code, msg } => {
+                std.sys.Stdio.eprintln("blooddb: ${code}: ${msg}")
+                return 1u8
+            }
+        }
+        let dbm: Db = db
+        let out: SqlOutcome = sql_try(mut dbm, sql)
+        if !out.ok {
+            if as_json {
+                std.sys.Stdio.write_out("${error_json(out.code, out.msg)}\n") ?? ()
+            } else {
+                std.sys.Stdio.eprintln("blooddb: ${out.msg}")
+            }
+            return 1u8
+        }
+        print_result(out.result, as_json)
+        if !save_db_dir(mut dbm, dir) {
+            std.sys.Stdio.eprintln("blooddb: save failed")
+            return 1u8
+        }
+        return 0u8
+    }
+    if cmd == "shell" {
+        let dir: str = flag_value(args, "--data", "blooddb-data")
+        let db: Db = try { load_db_dir(dir)? } catch {
+            DbError { code, msg } => {
+                std.sys.Stdio.eprintln("blooddb: ${code}: ${msg}")
+                return 1u8
+            }
+        }
+        let dbm: Db = db
+        return shell_run(mut dbm, dir)
+    }
+    if cmd == "bench" {
+        let n: u64 = 50000u64
+        if args.len() >= 2u64 && !args[1u64].starts_with("--") {
+            n = std.num.parse_u64(args[1u64]) catch { _ => 50000u64 }
+        }
+        let lookup_only: bool = has_flag(args, "--lookup-only")
+        let out: str = try { bench_json(n, lookup_only)? } catch {
+            DbError { code, msg } => error_json(code, msg)
+        }
+        std.sys.Stdio.write_out("${out}\n") ?? ()
+        return 0u8
+    }
+    if cmd == "serve" {
+        let port_s: str = flag_value(args, "--port", "8111")
+        let dir: str = flag_value(args, "--data", "blooddb-data")
+        let port: u64 = std.num.parse_u64(port_s) catch { _ => 8111u64 }
+        return serve_http(dir, port.to_u16())
+    }
+    std.sys.Stdio.eprintln(usage())
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}

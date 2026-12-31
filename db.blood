@@ -111,7 +111,7 @@ pub fn encode_row(cols: [Column], vals: [Value]) -> Vec<u8> fails { DbError } {
             .Null => out.push_byte(0u8),
             .Int { v } => {
                 out.push_byte(1u8)
-                out.push_i64(v)
+                out.push_u64_le(v.to_u64())
             }
             .Text { v } => {
                 out.push_byte(2u8)
@@ -374,6 +374,7 @@ pub fn db_create_table(mut db: Db, name: str, cols: [Column]) -> () fails { DbEr
     db.catalog_root = res.root
     db.pager.catalog_root = res.root
     db.tables.push(t)
+    db.commits = db.commits + 1u64
     db_log_dirty(mut db)
 }
 

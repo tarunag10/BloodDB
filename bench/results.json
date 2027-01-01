@@ -11,7 +11,7 @@
     "n": 50000,
     "lookup_only_runs": 1,
     "lookup_only_n": 200000,
-    "blood_command": "/home/tarun/work/blood-fleet/work/BloodDB/app bench 50000",
+    "blood_command": "BloodDB/app bench 50000",
     "python_baseline": "bench/baseline.py (4096-byte slotted B+tree pages, split, leaf chain scan, same WAL record layout, zlib.crc32)",
     "sqlite_baseline": "bench/sqlite_baseline.py (sqlite3 in-memory for txn/query workloads; WAL-mode file recovery row for WAL replay)",
     "units": "milliseconds unless suffixed _ns; speedup = python_ms / blood_ms"

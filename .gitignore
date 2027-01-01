@@ -3,3 +3,5 @@ app
 evals/eval_app
 desktop/desktop-app
 .vercel/
+__pycache__/
+*.pyc
